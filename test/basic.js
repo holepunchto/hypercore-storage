@@ -308,7 +308,7 @@ async function count(s, gte, lt) {
   return n
 }
 
-test.solo('blockCache opts do not break db opening', async function (t) {
+test('blockCache opts do not break db opening', async function (t) {
   const s = new Storage(await tmp(t), {
     blockCache: true
   })

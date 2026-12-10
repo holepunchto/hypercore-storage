@@ -1313,7 +1313,10 @@ function createColumnFamily(db, opts = {}) {
     blobFileSize = 256 * 1024 * 1024,
     blobGarbageCollectionAgeCutOff = 0.25,
     blobGarbageCollectionForceThreshold = 1.0,
-    writeBufferSize = 64 * 1024 * 1024
+    writeBufferSize = 64 * 1024 * 1024,
+    periodicCompactionSeconds = 0,
+    enableBlobDirectWrite = false,
+    blobDirectWritePartitions = 1
   } = opts
 
   const col = new RocksDB.ColumnFamily(COLUMN_FAMILY, {
@@ -1328,7 +1331,10 @@ function createColumnFamily(db, opts = {}) {
     blockCache,
     blobGarbageCollectionAgeCutOff,
     blobGarbageCollectionForceThreshold,
-    writeBufferSize
+    writeBufferSize,
+    periodicCompactionSeconds,
+    enableBlobDirectWrite,
+    blobDirectWritePartitions
   })
 
   return db.columnFamily(col)

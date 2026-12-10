@@ -307,3 +307,14 @@ async function count(s, gte, lt) {
   for await (const _ of s.db.iterator({ gte, lt })) n++
   return n
 }
+
+test.solo('blockCache opts do not break db opening', async function (t) {
+  const s = new Storage(await tmp(t), {
+    blockCache: true
+  })
+
+  await s.ready()
+  t.pass('opened')
+
+  await s.close()
+})

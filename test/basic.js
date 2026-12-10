@@ -307,3 +307,41 @@ async function count(s, gte, lt) {
   for await (const _ of s.db.iterator({ gte, lt })) n++
   return n
 }
+
+test('opts are passed down', async function (t) {
+  // all set to non-defaults
+  const s = new Storage(await tmp(t), {
+    blobFileSize: 128 * 1024 * 1024,
+    tableCacheIndexAndFilterBlocks: false,
+    optimizeFiltersForMemory: true,
+    blockCache: false,
+    blobGarbageCollectionAgeCutOff: 0.5,
+    blobGarbageCollectionForceThreshold: 0.8,
+    writeBufferSize: 32 * 1024 * 1024,
+    periodicCompactionSeconds: 3600,
+    enableBlobDirectWrite: true,
+    blobDirectWritePartitions: 4,
+    allowConcurrentMemtableWrite: false // required by enableBlobDirectWrite
+  })
+
+  const o = s.db.defaultColumnFamily._options
+
+  t.is(o.blobFileSize, 128 * 1024 * 1024)
+  t.is(o.tableCacheIndexAndFilterBlocks, false)
+  t.is(o.optimizeFiltersForMemory, true)
+  t.is(o.blockCache, false)
+  t.is(o.blobGarbageCollectionAgeCutOff, 0.5)
+  t.is(o.blobGarbageCollectionForceThreshold, 0.8)
+  t.is(o.writeBufferSize, 32 * 1024 * 1024)
+  t.is(o.periodicCompactionSeconds, 3600)
+  t.is(o.enableBlobDirectWrite, true)
+  t.is(o.blobDirectWritePartitions, 4)
+
+  const c = await s.createCore({ key: b4a.alloc(32), discoveryKey: b4a.alloc(32) })
+
+  await writeBlocks(c, 2)
+  t.alike(await readBlocks(c, 2), [b4a.from('block0'), b4a.from('block1')])
+
+  await c.close()
+  await s.close()
+})

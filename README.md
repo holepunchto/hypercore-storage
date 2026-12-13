@@ -81,7 +81,15 @@ Returns the core this has a dependency on.
 
 #### `await rx.getHints()`
 
-Returns the various storage/replication hints.
+Returns the various storage/replication hints. Hints include an optional
+`tailContiguousLength`: the number of consecutive locally available blocks ending at the
+committed head (`0` when the last block is missing). A hints record written by an older
+version omits the field, which means the value is unknown. `getInfo`/`getInfos` backfill a
+missing value on writable storage and compute it without writing on read-only storage.
+
+Every writer sharing a store must support `tailContiguousLength` before the first writable
+publication or backfill, since an older writer would drop the field. Writable downgrades
+are not supported.
 
 #### `await rx.getBlock(index)`
 

@@ -15,7 +15,9 @@ module.exports = {
   getDependency,
   getHints,
   getUserData,
-  getBitfieldPages
+  getBitfieldPages,
+  tailPage,
+  tailHead
 }
 
 async function createCore(t) {
@@ -101,6 +103,16 @@ async function getHints(core) {
   const p = rx.getHints()
   rx.tryFlush()
   return await p
+}
+
+function tailPage(bits) {
+  const page = b4a.alloc(4096)
+  for (const bit of bits) page[bit >> 3] |= 1 << (bit & 7)
+  return page
+}
+
+function tailHead(length) {
+  return { fork: 0, length, rootHash: b4a.alloc(32), signature: null }
 }
 
 async function getUserData(core, key) {

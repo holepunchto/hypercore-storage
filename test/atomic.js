@@ -12,7 +12,9 @@ const {
   getDependency,
   getHints,
   getUserData,
-  getBitfieldPages
+  getBitfieldPages,
+  tailPage,
+  tailHead
 } = require('./helpers')
 
 test('basic atomized flow with a single core', async (t) => {
@@ -196,6 +198,7 @@ test('atomized flow with all non-delete operations on a single core', async (t) 
     remoteContiguousLength: 0,
     recovering: 0
   }
+  const expPublishedHints = { ...expHints, tailContiguousLength: 0 }
   const expBitfields = [b4a.from('bitfield-data-1'), null]
   const expGroup = {
     key: b4a.alloc(32, 2),
@@ -232,7 +235,11 @@ test('atomized flow with all non-delete operations on a single core', async (t) 
   t.alike(await getDependency(core), null, 'dependency orig pre flush')
 
   t.alike(await getHints(atomCore), expHints, 'hints atom')
-  t.alike(await getHints(core), null, 'hints orig pre flush')
+  t.alike(
+    await getHints(core),
+    { contiguousLength: 0, remoteContiguousLength: 0, recovering: 0, tailContiguousLength: 0 },
+    'seeded hints orig pre flush'
+  )
 
   t.alike(await getUserData(atomCore, 'key'), b4a.from('value'), 'userdata atom')
   t.alike(await getUserData(core, 'key'), null, 'userdata orig pre flush')
@@ -249,7 +256,7 @@ test('atomized flow with all non-delete operations on a single core', async (t) 
   t.alike(await getAuth(core, 2), expAuth, 'auth orig post flush')
   t.alike(await getHead(core), expHead, 'head orig post flush')
   t.alike(await getDependency(core), expDependency, 'dependency orig post flush')
-  t.alike(await getHints(core), expHints, 'hints orig post flush')
+  t.alike(await getHints(core), expPublishedHints, 'hints orig post flush')
   t.alike(await getUserData(core, 'key'), b4a.from('value'), 'userdata orig post flush')
   t.alike(await getBitfieldPages(core, 2), expBitfields, 'bitfields orig post flush')
   t.alike(await getGroup(core), expGroup, 'group orig post flush')
@@ -388,4 +395,272 @@ test('conflicting writes to original core after an atomized write--atomized wins
   await atom.flush()
 
   t.alike(await readBlocks(core, 5), expected, 'core equal to atom one after flush')
+})
+
+test('atomized default tail commits in one physical batch', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const core = await s.createCore({ key: b4a.alloc(32, 31), discoveryKey: b4a.alloc(32, 31) })
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(new Set([5, 6, 7])))
+    tx.setHead(tailHead(8))
+    await tx.flush()
+  }
+  t.is((await getHints(core)).tailContiguousLength, 3, 'sanity check')
+
+  const atom = core.createAtom()
+  const atomCore = core.atomize(atom)
+
+  const tx = atomCore.write()
+  tx.putBitfieldPage(0, tailPage(new Set([4, 5, 6, 7])))
+  tx.setHints({ contiguousLength: 8, tailContiguousLength: 99 })
+  t.is(await tx.flush(), false, 'staged synchronously')
+  t.is((await getHints(atomCore)).contiguousLength, 8, 'read your writes')
+  t.is((await getHints(core)).tailContiguousLength, 3, 'raw default untouched while pending')
+
+  const write = s.db.write.bind(s.db)
+  let batches = 0
+  s.db.write = (opts) => {
+    batches++
+    return write(opts)
+  }
+
+  try {
+    await atom.flush()
+  } finally {
+    s.db.write = write
+  }
+
+  t.is(batches, 1, 'one physical batch, no repair flush')
+  const hints = await getHints(core)
+  t.is(hints.tailContiguousLength, 4, 'derived against the committed base at physical flush')
+  t.is(hints.contiguousLength, 8, 'staged hints kept')
+
+  await core.close()
+})
+
+test('failed physical flush leaves the raw default untouched', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const a = await s.createCore({ key: b4a.alloc(32, 32), discoveryKey: b4a.alloc(32, 32) })
+  const b = await s.createCore({ key: b4a.alloc(32, 33), discoveryKey: b4a.alloc(32, 33) })
+
+  {
+    const tx = b.write()
+    tx.putBitfieldPage(0, tailPage(new Set([0, 1])))
+    tx.setHead(tailHead(2))
+    await tx.flush()
+  }
+
+  const committedA = {
+    head: await getHead(a),
+    pages: await getBitfieldPages(a, 1),
+    hints: await getHints(a)
+  }
+  const committedB = await getHints(b)
+  t.is(committedA.head, null, 'sanity check: uncommitted head')
+  t.is(committedA.hints.tailContiguousLength, 0, 'sanity check: seeded tail')
+
+  const atom = a.createAtom()
+  const atomCore = a.atomize(atom)
+  {
+    const tx = atomCore.write()
+    tx.putBitfieldPage(0, tailPage(new Set([0])))
+    tx.setHead(tailHead(1))
+    await tx.flush()
+  }
+
+  // fail the physical batch the finalizer returns, after the tail was derived into it
+  const write = s.db.write.bind(s.db)
+  let injected = false
+  s.db.write = (opts) => {
+    const batch = write(opts)
+    if (injected) return batch
+    injected = true
+    batch.flush = () => {
+      delete batch.flush // the batch is pooled, do not leak the stub into the next write
+      batch.destroy()
+      return Promise.reject(new Error('injected batch failure'))
+    }
+    return batch
+  }
+
+  try {
+    await t.exception(atom.flush(), /injected batch failure/)
+  } finally {
+    s.db.write = write
+  }
+  t.ok(injected, 'the physical batch flush was reached')
+
+  t.alike(await getHead(a), committedA.head, 'committed head unchanged')
+  t.alike(await getBitfieldPages(a, 1), committedA.pages, 'committed pages unchanged')
+  t.alike(await getHints(a), committedA.hints, 'raw hints unchanged')
+  t.alike(await getHints(b), committedB, 'unrelated default untouched')
+
+  {
+    const tx = atomCore.write()
+    tx.putBitfieldPage(0, tailPage(new Set([0])))
+    tx.setHead(tailHead(1))
+    await tx.flush()
+  }
+  await atom.flush()
+
+  t.is((await getHead(a)).length, 1, 'a later successful flush commits')
+  t.ok(b4a.equals((await getBitfieldPages(a, 1))[0], tailPage(new Set([0]))), 'pages committed')
+  t.is((await getHints(a)).tailContiguousLength, 1, 'tail committed')
+  t.alike(await getHints(b), committedB, 'uninvolved default stays untouched')
+
+  await a.close()
+  await b.close()
+})
+
+test('overlapping atom and ordinary writes keep submission order', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const a = await s.createCore({ key: b4a.alloc(32, 36), discoveryKey: b4a.alloc(32, 36) })
+  const b = await s.createCore({ key: b4a.alloc(32, 37), discoveryKey: b4a.alloc(32, 37) })
+
+  const atom = s.createAtom()
+  const atomA = a.atomize(atom)
+  const atomB = b.atomize(atom)
+
+  {
+    const tx = atomA.write()
+    tx.putBitfieldPage(0, tailPage(new Set([0])))
+    tx.setHead(tailHead(1))
+    await tx.flush()
+  }
+  {
+    const tx = atomB.write()
+    tx.putBitfieldPage(0, tailPage(new Set([0])))
+    tx.setHead(tailHead(1))
+    await tx.flush()
+  }
+
+  const atomic = atom.flush()
+
+  const tx = b.write()
+  tx.putBitfieldPage(0, tailPage(new Set([0, 1])))
+  tx.setHead(tailHead(2))
+  const ordinary = tx.flush()
+
+  await Promise.all([atomic, ordinary])
+
+  t.is((await getHead(b)).length, 2, 'the later ordinary write wins on the shared core')
+  t.ok(
+    b4a.equals((await getBitfieldPages(b, 1))[0], tailPage(new Set([0, 1]))),
+    'the later page wins'
+  )
+  t.is((await getHints(b)).tailContiguousLength, 2, 'the later tail wins')
+  t.is((await getHead(a)).length, 1, 'the atom still commits the independent core')
+  t.is((await getHints(a)).tailContiguousLength, 1, 'the atom tail is published')
+
+  await a.close()
+  await b.close()
+})
+
+test('a later block-only write keeps submission order with a mixed batch', async (t) => {
+  const core = await createCore(t)
+
+  const mixed = core.write()
+  mixed.putBlock(0, b4a.from('mixed'))
+  mixed.putBitfieldPage(0, tailPage(new Set([0])))
+  mixed.setHead(tailHead(1))
+  const first = mixed.flush()
+
+  const later = core.write()
+  later.putBlock(0, b4a.from('later'))
+  const second = later.flush()
+
+  await Promise.all([first, second])
+
+  const rx = core.read()
+  const blockPromise = rx.getBlock(0)
+  const headPromise = rx.getHead()
+  const hintsPromise = rx.getHints()
+  rx.tryFlush()
+
+  t.is(b4a.toString(await blockPromise), 'later', 'the later block write wins')
+  t.is((await headPromise).length, 1, 'the earlier mixed batch still wrote its head')
+  t.is((await hintsPromise).tailContiguousLength, 1, 'the earlier mixed batch derived its tail')
+})
+
+test('atom tail includes an ordinary clear on a page it did not touch', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const core = await s.createCore({ key: b4a.alloc(32, 34), discoveryKey: b4a.alloc(32, 34) })
+  const length = 32768 + 8
+
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, b4a.alloc(4096, 0xff))
+    tx.putBitfieldPage(1, tailPage(new Set([0, 1, 2, 3, 4, 5, 6, 7])))
+    tx.setHead(tailHead(length))
+    await tx.flush()
+  }
+  t.is((await getHints(core)).tailContiguousLength, length, 'sanity check: fully contiguous')
+
+  const atom = core.createAtom()
+  const atomCore = core.atomize(atom)
+  {
+    const tx = atomCore.write()
+    tx.putBitfieldPage(1, tailPage(new Set([0, 1, 2, 3, 4, 5, 6, 7])))
+    await tx.flush()
+  }
+
+  {
+    const tx = core.write()
+    tx.deleteBitfieldPageRange(0, 1)
+    await tx.flush()
+  }
+  t.is((await getHints(core)).tailContiguousLength, 8, 'ordinary clear persisted')
+
+  await atom.flush()
+  t.is((await getHints(core)).tailContiguousLength, 8, 'tail reflects both pages')
+
+  await core.close()
+})
+
+test('named session writes do not change the default tail', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const core = await s.createCore({ key: b4a.alloc(32, 35), discoveryKey: b4a.alloc(32, 35) })
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(new Set([5, 6, 7])))
+    tx.setHead(tailHead(8))
+    await tx.flush()
+  }
+  const before = await getHints(core)
+
+  const named = await core.createSession('named', null)
+  {
+    const tx = named.write()
+    tx.putBitfieldPage(0, tailPage(new Set([0, 1, 2, 3, 4, 5, 6, 7])))
+    tx.setHead(tailHead(8))
+    tx.setHints({ contiguousLength: 8 })
+    await tx.flush()
+  }
+
+  t.alike(await getHints(core), before, 'default hints unchanged')
+  t.is((await getHints(named)).contiguousLength, 8, 'named writes went to the named pointer')
+
+  await named.close()
+  await core.close()
 })

@@ -1,8 +1,20 @@
 const test = require('brittle')
 const b4a = require('b4a')
-const { createCore, create, writeBlocks, readBlocks } = require('./helpers')
+const {
+  createCore,
+  create,
+  writeBlocks,
+  readBlocks,
+  getHead,
+  getHints,
+  getBitfieldPages,
+  tailPage,
+  tailHead
+} = require('./helpers')
 
 const HypercoreStorage = require('../')
+const hintsCodec = require('../lib/hints.js')
+const { deriveTail } = require('../lib/tail.js')
 const { core: keys } = require('../lib/keys.js')
 
 test('read and write hypercore blocks', async (t) => {
@@ -493,7 +505,11 @@ test('set and get hypercore hints', async (t) => {
     const rx = core.read()
     const p = rx.getHints()
     rx.tryFlush()
-    t.alike(await p, null, 'No hints on init core')
+    t.alike(
+      await p,
+      { contiguousLength: 0, remoteContiguousLength: 0, recovering: 0, tailContiguousLength: 0 },
+      'new core is seeded with a known zero tail'
+    )
   }
 
   {
@@ -509,9 +525,291 @@ test('set and get hypercore hints', async (t) => {
     const rx = core.read()
     const p = rx.getHints()
     rx.tryFlush()
-    const e = { contiguousLength: 2, remoteContiguousLength: 1, recovering: 0 }
+    const e = {
+      contiguousLength: 2,
+      remoteContiguousLength: 1,
+      recovering: 0,
+      tailContiguousLength: 0
+    }
     t.alike(await p, e, 'updated hints')
   }
+})
+
+test('hints codec keeps legacy fields and distinguishes an absent tail', (t) => {
+  const legacy = hintsCodec.decode(b4a.from('07020304', 'hex'))
+  t.alike(
+    { ...legacy },
+    { contiguousLength: 2, remoteContiguousLength: 3, recovering: 4 },
+    'old bytes decode to the three old fields'
+  )
+  t.absent(legacy.tailContiguousLength, 'legacy hints have no tail')
+
+  const unknown = hintsCodec.decode(
+    hintsCodec.encode({ contiguousLength: 2, remoteContiguousLength: 3, recovering: 4 })
+  )
+  t.absent(unknown.tailContiguousLength, 'an omitted tail stays absent')
+
+  const zero = hintsCodec.decode(hintsCodec.encode({ ...unknown, tailContiguousLength: 0 }))
+  t.is(zero.tailContiguousLength, 0, 'a known zero round-trips as a number')
+
+  const five = hintsCodec.decode(hintsCodec.encode({ ...unknown, tailContiguousLength: 5 }))
+  t.is(five.tailContiguousLength, 5, 'a known five round-trips as a number')
+
+  t.not(
+    b4a.compare(
+      hintsCodec.encode({ ...unknown, tailContiguousLength: 0 }),
+      hintsCodec.encode(unknown)
+    ),
+    0,
+    'zero encodes differently from absence'
+  )
+  t.is(hintsCodec.decode(null), null, 'null stays null')
+})
+
+test('hints codec reads inherited and non-enumerable fields', (t) => {
+  const input = Object.create({ contiguousLength: 2 })
+  Object.defineProperty(input, 'remoteContiguousLength', { value: 3 })
+  input.recovering = 4
+  input.tailContiguousLength = 0
+
+  t.alike(hintsCodec.decode(hintsCodec.encode(input)), {
+    contiguousLength: 2,
+    remoteContiguousLength: 3,
+    recovering: 4,
+    tailContiguousLength: 0
+  })
+})
+
+test('hints codec reads fields through the original receiver', (t) => {
+  class Hints {
+    #contiguous = 2
+
+    get contiguousLength() {
+      return this.#contiguous
+    }
+  }
+
+  const input = new Hints()
+  input.remoteContiguousLength = 3
+  input.recovering = 4
+
+  let encoded = null
+  try {
+    encoded = hintsCodec.encode(input)
+  } catch (err) {
+    t.fail(err.message)
+  }
+
+  t.alike(hintsCodec.decode(encoded), {
+    contiguousLength: 2,
+    remoteContiguousLength: 3,
+    recovering: 4
+  })
+})
+
+test('hints codec keeps a non-writable explicit zero', (t) => {
+  const input = Object.freeze({
+    contiguousLength: 2,
+    remoteContiguousLength: 3,
+    recovering: 4,
+    tailContiguousLength: 0
+  })
+
+  t.is(hintsCodec.decode(hintsCodec.encode(input)).tailContiguousLength, 0)
+})
+
+test('derive tail on an empty core reads nothing', async (t) => {
+  let reads = 0
+  const tail = await deriveTail(0, () => {
+    reads++
+    return null
+  })
+
+  t.is(tail, 0)
+  t.is(reads, 0)
+})
+
+test('derive tail stops at a missing page', async (t) => {
+  const reads = []
+  const tail = await deriveTail(5, (index) => {
+    reads.push(index)
+    return null
+  })
+
+  t.is(tail, 0)
+  t.alike(reads, [0], 'one page read')
+})
+
+test('derive tail crosses pages until the first unset bit', async (t) => {
+  const page0 = b4a.alloc(4096)
+  const page1 = b4a.alloc(4096)
+  page0[4095] = 0x80 // bit 32767
+  page1[0] = 0xff // bits 32768..32775, including padding above the head
+
+  const reads = []
+  const tail = await deriveTail(32770, (index) => {
+    reads.push(index)
+    return index === 0 ? page0 : page1
+  })
+
+  t.is(tail, 3, 'suffix 32767..32769')
+  t.alike(reads, [1, 0], 'walked down across the page boundary')
+})
+
+test('derive tail treats absent page bytes as unset', async (t) => {
+  t.is(await deriveTail(20, () => b4a.from([0x01])), 0)
+})
+
+test('derive tail reuses a known suffix without reading old pages', async (t) => {
+  const PAGE = 32768
+  const reads = []
+  const tail = await deriveTail(
+    PAGE * 3 + 2,
+    (index) => {
+      reads.push(index)
+      return index === 3 ? b4a.from([0x03]) : null
+    },
+    { length: PAGE * 3, tail: PAGE * 3, touched: [] }
+  )
+
+  t.is(tail, PAGE * 3 + 2)
+  t.alike(reads, [3], 'only the appended page was read')
+})
+
+test('derive tail appends across a page onto a known suffix', async (t) => {
+  const PAGE = 32768
+  const full = b4a.alloc(4096, 0xff)
+  const reads = []
+  const tail = await deriveTail(
+    PAGE * 4 + 2,
+    (index) => {
+      reads.push(index)
+      return index === 4 ? b4a.from([0x03]) : index === 3 ? full : null
+    },
+    { length: PAGE * 3, tail: PAGE * 3, touched: [] }
+  )
+
+  t.is(tail, PAGE * 4 + 2)
+  t.alike(reads, [4, 3], 'only the two appended pages were read')
+})
+
+test('derive tail lands on the highest rewritten page', async (t) => {
+  const PAGE = 32768
+  const full = b4a.alloc(4096, 0xff)
+
+  for (const touched of [
+    [[1, 3]],
+    [
+      [1, 2],
+      [2, 3]
+    ]
+  ]) {
+    const reads = []
+    const tail = await deriveTail(
+      PAGE * 4,
+      (index) => {
+        reads.push(index)
+        return index === 1 ? full : null
+      },
+      { length: PAGE * 4, tail: PAGE * 4, touched }
+    )
+
+    t.is(tail, PAGE, `page 2 is the gap for ${JSON.stringify(touched)}`)
+    t.alike(reads, [2], `the highest rewritten page is read first for ${JSON.stringify(touched)}`)
+  }
+
+  {
+    const reads = []
+    const tail = await deriveTail(
+      PAGE * 4,
+      (index) => {
+        reads.push(index)
+        return full
+      },
+      {
+        length: PAGE * 4,
+        tail: PAGE * 4,
+        touched: [
+          [1, 2],
+          [2, 3]
+        ]
+      }
+    )
+
+    t.is(tail, PAGE * 4, 'adjacent spans merge and stay set')
+    t.alike(reads, [2, 1], 'both rewritten pages after the merge are read')
+  }
+})
+
+test('derive tail appends into a rewritten last page above a lower gap', async (t) => {
+  const PAGE = 32768
+  const full = b4a.alloc(4096, 0xff)
+  const lower = b4a.alloc(4096, 0xff)
+  lower[0] = 0xdf // page 11: bit 5 cleared, every higher bit set
+
+  const reads = []
+  const tail = await deriveTail(
+    PAGE * 1000 + 2,
+    (index) => {
+      reads.push(index)
+      if (index === 1000) return b4a.from([0x03]) // previous tail block plus the new one
+      if (index === 11) return lower
+      if (index === 10) return full
+      return null
+    },
+    {
+      length: PAGE * 1000 + 1,
+      tail: PAGE * 1000 + 1,
+      touched: [
+        [10, 12],
+        [1000, 1001]
+      ]
+    }
+  )
+
+  t.is(tail, PAGE * 989 - 4, 'stops at the cleared bit on the highest rewritten page')
+  t.alike(reads, [1000, 11], 'only the partial last page and the highest rewritten page')
+})
+
+test('derive tail reuses the previous gap only while untouched', async (t) => {
+  const page = b4a.from([0x1b]) // bits 0, 1, 3 and 4 set, bit 2 cleared
+  const reads = []
+  const getPage = (index) => {
+    reads.push(index)
+    return page
+  }
+
+  t.is(await deriveTail(5, getPage, { length: 5, tail: 2, touched: [] }), 2)
+  t.alike(reads, [], 'an untouched gap needs no read')
+
+  t.is(await deriveTail(5, getPage, { length: 5, tail: 2, touched: [[0, 1]] }), 2)
+  t.alike(reads, [0], 'a rewritten gap is re-read')
+})
+
+test('derive tail sees an older bit cleared in a rewritten page', async (t) => {
+  const page = b4a.from([0x1b]) // bits 0, 1, 3 and 4 set, bit 2 cleared
+  const tail = await deriveTail(5, () => page, {
+    length: 5,
+    tail: 5,
+    touched: [[0, 1]]
+  })
+
+  t.is(tail, 2, 'the cleared bit shortens the suffix')
+})
+
+test('derive tail on a truncated unchanged suffix reads nothing', async (t) => {
+  let reads = 0
+  const tail = await deriveTail(
+    50,
+    () => {
+      reads++
+      return null
+    },
+    { length: 100, tail: 100, touched: [] }
+  )
+
+  t.is(tail, 50)
+  t.is(reads, 0)
 })
 
 test('set and get hypercore userdata', async (t) => {
@@ -1087,8 +1385,9 @@ test('compact core reclaims space of cleared blocks', async (t) => {
     discoveryKey: b4a.alloc(32)
   })
 
-  const start = keys.data(core.core.dataPointer)
-  const end = keys.data(core.core.dataPointer + 1)
+  // measure only the block-key interval so the seeded hints record cannot mask reclamation
+  const start = keys.block(core.core.dataPointer, 0)
+  const end = keys.block(core.core.dataPointer, Infinity)
 
   await writeBlocks(core, 2)
   await s.db.flush()
@@ -1112,4 +1411,463 @@ test('compact core reclaims space of cleared blocks', async (t) => {
 
   await core.close()
   await s.close()
+})
+
+// independent bit-by-bit oracle over a committed model
+function tailOracle(bits, length) {
+  let tail = 0
+  while (tail < length && bits.has(length - 1 - tail)) tail++
+  return tail
+}
+
+test('default tail is seeded only on a genuinely new core', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const discoveryKey = b4a.alloc(32, 21)
+  const core = await s.createCore({ key: b4a.alloc(32, 21), discoveryKey })
+  t.alike(
+    await getHints(core),
+    { contiguousLength: 0, remoteContiguousLength: 0, recovering: 0, tailContiguousLength: 0 },
+    'new default starts with a known zero tail'
+  )
+
+  const resumed = await s.resumeCore(discoveryKey)
+  t.alike(await getHints(resumed), await getHints(core), 'resume does not reset the record')
+  await resumed.close()
+
+  const explicit = await s.createCore({
+    key: b4a.alloc(32, 22),
+    discoveryKey: b4a.alloc(32, 22),
+    core: { corePointer: 7, dataPointer: 7 }
+  })
+  t.is(await getHints(explicit), null, 'a prepopulated explicit pointer is not seeded')
+  await explicit.close()
+
+  await core.close()
+})
+
+test('creation keeps hints when it reuses an occupied data pointer', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const explicitKey = b4a.alloc(32, 32)
+  const explicit = await s.createCore({
+    key: explicitKey,
+    discoveryKey: explicitKey,
+    core: { corePointer: 7, dataPointer: 0 }
+  })
+
+  const page = tailPage(new Set([5, 6, 7]))
+  {
+    const tx = explicit.write()
+    tx.putBitfieldPage(0, page)
+    tx.setHead(tailHead(8))
+    tx.setHints({ contiguousLength: 5, remoteContiguousLength: 2, recovering: 0 })
+    await tx.flush()
+  }
+
+  const before = await getHints(explicit)
+  t.alike(
+    before,
+    { contiguousLength: 5, remoteContiguousLength: 2, recovering: 0, tailContiguousLength: 3 },
+    'explicit pointer holds a positive tail and live fields'
+  )
+
+  const implicitKey = b4a.alloc(32, 33)
+  const implicit = await s.createCore({ key: implicitKey, discoveryKey: implicitKey })
+  t.is(
+    implicit.core.dataPointer,
+    explicit.core.dataPointer,
+    'implicit creation reuses the data pointer'
+  )
+  t.is(
+    implicit.core.corePointer === explicit.core.corePointer,
+    false,
+    'core pointers stay distinct'
+  )
+
+  // raw committed hints before any getInfo call
+  t.alike(await getHints(explicit), before, 'reuse keeps the live hint fields')
+  t.is((await getHead(explicit)).length, 8, 'reuse keeps the committed head')
+  t.ok(b4a.equals((await getBitfieldPages(explicit, 1))[0], page), 'reuse keeps the committed page')
+
+  const infos = await s.getInfos([explicitKey, implicitKey])
+  t.alike(infos[0].hints, before, 'the explicit key still sees the committed hints')
+  t.alike(infos[1].hints, before, 'the reusing key sees the shared hints')
+
+  await implicit.close()
+  await explicit.close()
+})
+
+test('default tail follows committed head and bitfield changes', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const discoveryKey = b4a.alloc(32, 23)
+  const core = await s.createCore({ key: b4a.alloc(32, 23), discoveryKey })
+
+  let bits = new Set()
+
+  const check = async (length, expected) => {
+    t.is(tailOracle(bits, length), expected, 'independent oracle')
+    const hints = await getHints(core)
+    t.is(hints.tailContiguousLength, expected, 'raw hint before getInfo')
+    const info = await s.getInfo(discoveryKey)
+    t.is(info.hints.tailContiguousLength, hints.tailContiguousLength, 'getInfo sees the same tail')
+  }
+
+  await check(0, 0)
+
+  bits = new Set([5, 6, 7])
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(bits))
+    tx.setHead(tailHead(8))
+    await tx.flush()
+  }
+  await check(8, 3)
+
+  bits.add(4)
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(bits))
+    await tx.flush()
+  }
+  await check(8, 4)
+
+  bits.delete(6)
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(bits))
+    await tx.flush()
+  }
+  await check(8, 1)
+
+  {
+    const tx = core.write()
+    tx.setHead(tailHead(9))
+    await tx.flush()
+  }
+  await check(9, 0)
+
+  {
+    const tx = core.write()
+    tx.deleteHead()
+    await tx.flush()
+  }
+  await check(0, 0)
+
+  await core.close()
+})
+
+test('default tail overlays ordered page changes in one batch', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const core = await s.createCore({ key: b4a.alloc(32, 24), discoveryKey: b4a.alloc(32, 24) })
+  const all = new Set([0, 1, 2, 3, 4, 5, 6, 7])
+
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(all))
+    tx.setHead(tailHead(8))
+    await tx.flush()
+  }
+  t.is((await getHints(core)).tailContiguousLength, 8, 'sanity check')
+
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(new Set([1, 2])))
+    tx.deleteBitfieldPageRange(0, 1)
+    tx.putBitfieldPage(0, tailPage(new Set([7])))
+    await tx.flush()
+  }
+  t.ok(b4a.equals((await getBitfieldPages(core, 1))[0], tailPage(new Set([7]))), 'last put wins')
+  t.is((await getHints(core)).tailContiguousLength, 1, 'ordered overlay is derived once')
+
+  {
+    const tx = core.write()
+    tx.deleteBitfieldPageRange(0, -1)
+    tx.putBitfieldPage(0, tailPage(new Set([0, 1, 2, 3])))
+    tx.putBitfieldPage(0, tailPage(new Set([0, 1])))
+    tx.setHead(tailHead(2))
+    await tx.flush()
+  }
+  t.is((await getHints(core)).tailContiguousLength, 2, 'repeated writes keep the final page')
+
+  await core.close()
+})
+
+test('default tail is written in the same physical batch', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const core = await s.createCore({ key: b4a.alloc(32, 25), discoveryKey: b4a.alloc(32, 25) })
+
+  const write = core.db.write.bind(core.db)
+  let batches = 0
+  core.db.write = (opts) => {
+    batches++
+    return write(opts)
+  }
+
+  try {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(new Set([5, 6, 7])))
+    tx.setHead(tailHead(8))
+    tx.setHints({ contiguousLength: 8 })
+    await tx.flush()
+  } finally {
+    core.db.write = write
+  }
+
+  t.is(batches, 1, 'one physical batch, no repair flush')
+  t.is((await getHints(core)).tailContiguousLength, 3, 'tail persisted')
+  await core.close()
+})
+
+test('default tail survives hints-only rewrites', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const core = await s.createCore({ key: b4a.alloc(32, 26), discoveryKey: b4a.alloc(32, 26) })
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(new Set([5, 6, 7])))
+    tx.setHead(tailHead(8))
+    await tx.flush()
+  }
+  t.is((await getHints(core)).tailContiguousLength, 3, 'sanity check')
+
+  {
+    const tx = core.write()
+    tx.setHints({
+      contiguousLength: 8,
+      remoteContiguousLength: 0,
+      recovering: 0,
+      tailContiguousLength: 99
+    })
+    await tx.flush()
+  }
+  t.is((await getHints(core)).tailContiguousLength, 3, 'a stale supplied tail is ignored')
+
+  {
+    const tx = core.write()
+    tx.setHints({ contiguousLength: 8, remoteContiguousLength: 0, recovering: 0 })
+    await tx.flush()
+  }
+  t.is((await getHints(core)).tailContiguousLength, 3, 'an omitted tail keeps the committed one')
+
+  {
+    const tx = core.write()
+    t.is(tx.setSeed, undefined, 'a caller transaction cannot seed a tail')
+    tx.putBitfieldPage(0, tailPage(new Set([4, 5, 6, 7])))
+    tx.setHints({ contiguousLength: 8, tailContiguousLength: 99 }, 'seed')
+    await tx.flush()
+  }
+  t.is((await getHints(core)).tailContiguousLength, 4, 'an extra argument cannot seed a tail')
+
+  {
+    const tx = core.write()
+    tx.setHints({ contiguousLength: 8, tailContiguousLength: 77 }, 'seed')
+    await tx.flush()
+  }
+  t.is((await getHints(core)).tailContiguousLength, 4, 'hints-only still keeps the committed tail')
+
+  await core.close()
+})
+
+test('a default mutation publishes a tail when hints are missing', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const core = await s.createCore({
+    key: b4a.alloc(32, 30),
+    discoveryKey: b4a.alloc(32, 30),
+    core: { corePointer: 10, dataPointer: 10 }
+  })
+  t.is(await getHints(core), null, 'explicit pointer starts without a hints record')
+
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(new Set([0, 1, 2, 3, 4, 5, 6, 7])))
+    tx.setHead(tailHead(8))
+    await tx.flush()
+  }
+  t.alike(
+    await getHints(core),
+    { contiguousLength: 0, remoteContiguousLength: 0, recovering: 0, tailContiguousLength: 8 },
+    'the first mutation publishes the exact tail with the default fields'
+  )
+
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(new Set([0, 1, 2, 4, 5, 6, 7])))
+    await tx.flush()
+  }
+  t.alike(
+    await getHints(core),
+    { contiguousLength: 0, remoteContiguousLength: 0, recovering: 0, tailContiguousLength: 4 },
+    'later mutations keep the record current'
+  )
+
+  await core.close()
+})
+
+test('legacy hints-only rewrites keep unknown without a scan', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const core = await s.createCore({
+    key: b4a.alloc(32, 31),
+    discoveryKey: b4a.alloc(32, 31),
+    core: { corePointer: 11, dataPointer: 11 }
+  })
+
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(new Set([0, 1, 2, 3, 4, 5, 6, 7])))
+    tx.setHead(tailHead(8))
+    await tx.flush()
+  }
+
+  // overwrite the record with genuine legacy bytes (no tail flag), like pre-upgrade storage
+  {
+    const tx = core.db.write({ autoDestroy: true })
+    tx.tryPut(keys.hints(core.core.dataPointer), b4a.from('07020304', 'hex'))
+    await tx.flush()
+  }
+  t.alike(
+    await getHints(core),
+    { contiguousLength: 2, remoteContiguousLength: 3, recovering: 4 },
+    'legacy record without a tail'
+  )
+
+  {
+    const tx = core.write()
+    tx.setHints({ contiguousLength: 2, remoteContiguousLength: 3, tailContiguousLength: 5 })
+    await tx.flush()
+  }
+  const hints = await getHints(core)
+  t.is(hints.contiguousLength, 2, 'the caller fields are kept')
+  t.is('tailContiguousLength' in hints, false, 'unknown stays unknown without a scan')
+
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(new Set([0, 1, 2, 3, 4, 5, 6])))
+    await tx.flush()
+  }
+  t.is((await getHints(core)).tailContiguousLength, 0, 'a mutation fills the legacy record')
+  t.is((await getHints(core)).contiguousLength, 2, 'legacy fields survive the mutation')
+
+  await core.close()
+})
+
+test('setRecovering keeps committed tails and does not backfill', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const core = await s.createCore({ key: b4a.alloc(32, 28), discoveryKey: b4a.alloc(32, 28) })
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(new Set([5, 6, 7])))
+    tx.setHead(tailHead(8))
+    await tx.flush()
+  }
+
+  const legacy = await s.createCore({
+    key: b4a.alloc(32, 29),
+    discoveryKey: b4a.alloc(32, 29),
+    core: { corePointer: 9, dataPointer: 9 }
+  })
+  {
+    // genuine pre-upgrade record bytes: fields only, no tail flag
+    const tx = legacy.db.write({ autoDestroy: true })
+    tx.tryPut(keys.hints(legacy.core.dataPointer), b4a.from('07020304', 'hex'))
+    await tx.flush()
+  }
+
+  await s.setRecovering()
+
+  const hints = await getHints(core)
+  t.is(hints.tailContiguousLength, 3, 'committed tail kept through recovering')
+  t.ok(hints.recovering > 0, 'recovering was set')
+
+  const legacyHints = await getHints(legacy)
+  t.is(legacyHints.contiguousLength, 2, 'legacy fields kept through recovering')
+  t.is('tailContiguousLength' in legacyHints, false, 'legacy tail stays unknown')
+  t.ok(legacyHints.recovering > 0, 'legacy recovering was set')
+
+  {
+    const tx = core.write()
+    tx.putBitfieldPage(0, tailPage(new Set([4, 5, 6, 7])))
+    await tx.flush()
+  }
+  t.is((await getHints(core)).tailContiguousLength, 4, 'later writes still derive')
+
+  await legacy.close()
+  await core.close()
+})
+
+test('tail guard serializes one core and lets independent cores through', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const View = require('../lib/view.js')
+  const order = []
+  let release
+  let entered
+
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const holding = new Promise((resolve) => {
+    entered = resolve
+  })
+
+  const a = View.withLock(s.db, 0, async () => {
+    order.push('a-start')
+    entered()
+    await gate
+    order.push('a-end')
+  })
+  await holding
+
+  const b = View.withLock(s.db, 0, () => {
+    order.push('b')
+  })
+  const c = View.withLock(s.db, 1, () => {
+    order.push('c')
+  })
+  const d = View.exclusive(s.db, () => {
+    order.push('d')
+  })
+
+  await new Promise((resolve) => setImmediate(resolve))
+  t.alike(order, ['a-start', 'c'], 'same core waits, independent core runs, lifecycle waits')
+
+  release()
+  await Promise.all([a, b, c, d])
+  t.alike(order, ['a-start', 'c', 'a-end', 'b', 'd'], 'same-core publications stay ordered')
 })

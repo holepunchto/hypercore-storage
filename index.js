@@ -8,6 +8,12 @@ const fs = require('fs')
 const Xache = require('xache')
 
 const View = require('./lib/view.js')
+const hintsCodec = require('./lib/hints.js')
+const { deriveTail } = require('./lib/tail.js')
+const schema = require('./encoding/spec/hyperschema')
+
+const CORESTORE_CORE = schema.getEncoding('@corestore/core')
+const CORE_HEAD = schema.getEncoding('@core/head')
 
 const VERSION = 2
 const COLUMN_FAMILY = 'corestore'
@@ -70,7 +76,9 @@ class Atom {
       const plen = this.preflushes.length
       for (let i = 0; i < plen; i++) this.preflushes[i]()
 
-      await View.flush(this.view.changes, this.db)
+      // View.flush consumes the submitted list and owners synchronously, so the live
+      // atom view needs no defensive copy before the committed-base reads
+      await View.flush(this.view.changes, this.db, this.view.owners)
 
       const promises = []
       const len = this.flushes.length // in case of reentry
@@ -85,13 +93,16 @@ class Atom {
   }
 }
 
+const DEFAULT_CORE = Symbol('default-core')
+
 class HypercoreStorage {
-  constructor(store, db, treeCache, core, view, atom) {
+  constructor(store, db, treeCache, core, view, atom, isDefault = false) {
     this.store = store
     this.db = db
     this.core = core
     this.view = view
     this.atom = atom
+    this[DEFAULT_CORE] = isDefault
 
     this.view.readStart()
     this.treeCache = treeCache
@@ -207,7 +218,8 @@ class HypercoreStorage {
       this.treeCache,
       this.core,
       this.view.snapshot(),
-      this.atom
+      this.atom,
+      this[DEFAULT_CORE]
     )
   }
 
@@ -229,7 +241,8 @@ class HypercoreStorage {
       this.treeCache,
       this.core,
       atom.view,
-      atom
+      atom,
+      this[DEFAULT_CORE]
     )
   }
 
@@ -293,7 +306,8 @@ class HypercoreStorage {
       this.treeCache,
       core,
       this.atom ? this.view : new View(),
-      this.atom
+      this.atom,
+      false
     )
   }
 
@@ -357,7 +371,8 @@ class HypercoreStorage {
       this.treeCache,
       core,
       this.atom ? this.view : new View(),
-      this.atom
+      this.atom,
+      false
     )
   }
 
@@ -369,7 +384,13 @@ class HypercoreStorage {
       dependencies: this._addDependency(null)
     }
 
-    const coreTx = new CoreTX(core, this.db, atom.view, [])
+    const coreTx = new CoreTX(
+      core,
+      this.db,
+      atom.view,
+      [],
+      this[DEFAULT_CORE] ? core.dataPointer : -1
+    )
 
     if (length > 0) coreTx.setHead(head)
 
@@ -415,15 +436,18 @@ class HypercoreStorage {
     coreTx.setSessions([]) // Clear sessions record
     await coreTx.flush()
 
-    const tx = this.db.write({ autoDestroy: true })
+    // the data deletes are a lifecycle barrier
+    await View.exclusive(this.db, async () => {
+      const tx = this.db.write({ autoDestroy: true })
 
-    for (const { dataPointer } of existingSessions) {
-      const start = core.data(dataPointer)
-      const end = core.data(dataPointer + 1)
-      tx.tryDeleteRange(start, end)
-    }
+      for (const { dataPointer } of existingSessions) {
+        const start = core.data(dataPointer)
+        const end = core.data(dataPointer + 1)
+        tx.tryDeleteRange(start, end)
+      }
 
-    await tx.flush()
+      await tx.flush()
+    })
   }
 
   read(fork = -1) {
@@ -434,7 +458,8 @@ class HypercoreStorage {
   }
 
   write() {
-    return new CoreTX(this.core, this.db, this.atom ? this.view : null, [])
+    const pointer = this[DEFAULT_CORE] ? this.core.dataPointer : -1
+    return new CoreTX(this.core, this.db, this.atom ? this.view : null, [], pointer)
   }
 
   close() {
@@ -598,30 +623,32 @@ class CorestoreStorage {
     // only drop the alias if it still points at this core
     const aliased = record && record.alias ? await this.getAlias(record.alias) : null
 
-    const tx = this.db.write({ autoDestroy: true })
+    return View.exclusive(this.db, async () => {
+      const tx = this.db.write({ autoDestroy: true })
 
-    tx.tryDelete(store.core(auth.discoveryKey))
-    if (aliased && b4a.equals(aliased, auth.discoveryKey)) {
-      tx.tryDelete(store.coreByAlias(record.alias))
-    }
-
-    // clear core
-    const start = core.core(ptr.corePointer)
-    const end = core.core(ptr.corePointer + 1)
-    tx.tryDeleteRange(start, end)
-
-    // clear the default session's data, the sessions below only list named ones
-    tx.tryDeleteRange(core.data(ptr.dataPointer), core.data(ptr.dataPointer + 1))
-
-    if (sessions) {
-      for (const { dataPointer } of sessions) {
-        const start = core.data(dataPointer)
-        const end = core.data(dataPointer + 1)
-        tx.tryDeleteRange(start, end)
+      tx.tryDelete(store.core(auth.discoveryKey))
+      if (aliased && b4a.equals(aliased, auth.discoveryKey)) {
+        tx.tryDelete(store.coreByAlias(record.alias))
       }
-    }
 
-    return tx.flush()
+      // clear core
+      const start = core.core(ptr.corePointer)
+      const end = core.core(ptr.corePointer + 1)
+      tx.tryDeleteRange(start, end)
+
+      // clear the default session's data, the sessions below only list named ones
+      tx.tryDeleteRange(core.data(ptr.dataPointer), core.data(ptr.dataPointer + 1))
+
+      if (sessions) {
+        for (const { dataPointer } of sessions) {
+          const start = core.data(dataPointer)
+          const end = core.data(dataPointer + 1)
+          tx.tryDeleteRange(start, end)
+        }
+      }
+
+      return await tx.flush()
+    })
   }
 
   static isCoreStorage(db) {
@@ -766,7 +793,7 @@ class CorestoreStorage {
 
     if (this.enters === 0 || this.view.size() > 128) {
       try {
-        await View.flush(this.view.changes, this.db)
+        await View.flush(this.view.changes, this.db, this.view.owners)
         this.flushing.resolve()
       } catch (err) {
         this.flushing.reject(err)
@@ -948,7 +975,7 @@ class CorestoreStorage {
     const tx = new CorestoreTX(view)
 
     try {
-      const infos = await this._getInfos(keys, { auth: false, head: false, hints: true })
+      const infos = await this._getInfos(keys, { auth: false, head: false, hints: true }, false)
       for (const inf of infos) {
         tx.setCoreHints(inf.core, { ...inf.hints, recovering })
       }
@@ -1038,30 +1065,25 @@ class CorestoreStorage {
     return this._getInfos(discoveryKeys, opts)
   }
 
-  async _getInfos(discoveryKeys, { auth = true, head = true, hints = true } = {}) {
-    const rx = new CorestoreRX(this.db, EMPTY)
-    const corePromises = new Array(discoveryKeys.length)
+  async _getInfos(discoveryKeys, { auth = true, head = true, hints = true } = {}, backfill = true) {
+    // public hints read one committed snapshot so mappings, records, hidden heads
+    // and pages agree; recovery and hints:false read live without backfill
+    const filled = hints && backfill
+    const db = this.db
+    const stamp = filled ? View.stamp(db) : null
+    const snapshot = filled ? db.snapshot() : null
 
-    for (let i = 0; i < discoveryKeys.length; i++) {
-      corePromises[i] = rx.getCore(discoveryKeys[i])
+    try {
+      const read = snapshot === null ? db.read() : snapshot.read()
+
+      try {
+        return await readInfos(read, this, discoveryKeys, auth, head, hints, filled, stamp)
+      } finally {
+        read.destroy()
+      }
+    } finally {
+      if (snapshot !== null) await snapshot.close()
     }
-
-    rx.tryFlush()
-
-    const cores = await Promise.all(corePromises)
-    const read = this.db.read({ autoDestroy: true })
-
-    const resultPromises = new Array(cores.length)
-
-    for (let i = 0; i < cores.length; i++) {
-      resultPromises[i] = cores[i]
-        ? getInfoFromBatch(read, cores[i], discoveryKeys[i], auth, head, hints)
-        : null
-    }
-
-    read.tryFlush()
-
-    return Promise.all(resultPromises)
   }
 
   async suspend({ log = noop } = {}) {
@@ -1158,7 +1180,15 @@ class CorestoreStorage {
       dataPointer = dependency.dataPointer
     }
 
-    const result = new HypercoreStorage(this, this.db.session(), this.treeCache, core, EMPTY, null)
+    const result = new HypercoreStorage(
+      this,
+      this.db.session(),
+      this.treeCache,
+      core,
+      EMPTY,
+      null,
+      true
+    )
 
     if (version < VERSION) await this._migrateCore(result, discoveryKey, version, create)
     return result
@@ -1177,8 +1207,8 @@ class CorestoreStorage {
 
     rx.tryFlush()
 
-    let [core, head] = await Promise.all([corePromise, headPromise])
-    if (core) return this._resumeFromPointers(view, discoveryKey, true, core)
+    let [record, head] = await Promise.all([corePromise, headPromise])
+    if (record) return this._resumeFromPointers(view, discoveryKey, true, record)
 
     if (head === null) head = initStoreHead()
     if (head.defaultDiscoveryKey === null) head.defaultDiscoveryKey = discoveryKey
@@ -1186,10 +1216,10 @@ class CorestoreStorage {
     const corePointer = ptrs ? ptrs.corePointer : head.cores++
     const dataPointer = ptrs ? ptrs.dataPointer : head.datas++
 
-    core = { version: VERSION, corePointer, dataPointer, alias }
+    record = { version: VERSION, corePointer, dataPointer, alias }
 
     tx.setHead(head)
-    tx.putCore(discoveryKey, core)
+    tx.putCore(discoveryKey, record)
     if (alias) tx.putCoreByAlias(alias, discoveryKey)
 
     const ptr = { corePointer, dataPointer, dependencies: [] }
@@ -1209,9 +1239,24 @@ class CorestoreStorage {
       }
     }
 
+    // seed a known zero only for a genuinely new empty default, never for resumed or explicit pointers
+    if (!ptrs) {
+      tx.changes.push([
+        core.hints(dataPointer),
+        hintsCodec.encode({
+          contiguousLength: 0,
+          remoteContiguousLength: 0,
+          recovering: 0,
+          tailContiguousLength: 0
+        }),
+        null,
+        { pointer: dataPointer, kind: 'seed' }
+      ])
+    }
+
     tx.apply()
 
-    return new HypercoreStorage(this, this.db.session(), this.treeCache, ptr, EMPTY, null)
+    return new HypercoreStorage(this, this.db.session(), this.treeCache, ptr, EMPTY, null, true)
   }
 
   async createCore(data) {
@@ -1337,7 +1382,7 @@ function createColumnFamily(db, opts = {}) {
     blobDirectWritePartitions
   })
 
-  return db.columnFamily(col)
+  return db.columnFamily(db.opened ? COLUMN_FAMILY : col)
 }
 
 function getLastDependency(storage) {
@@ -1417,21 +1462,240 @@ function shouldRecover(err) {
 
 function noop() {}
 
-async function getInfoFromBatch(db, c, discoveryKey, getAuth, getHead, getHints) {
-  const authPromise = getAuth ? CoreRX.getAuth(db, c) : null
-  const headPromise = getHead ? CoreRX.getHead(db, c) : null
-  const hintsPromise = getHints ? CoreRX.getHints(db, c) : null
+// One batched loader for getInfo/getInfos and recovery: mapping, requested fields
+// and, for public hints, the missing tails all read from the supplied handle.
+async function readInfos(
+  read,
+  storage,
+  discoveryKeys,
+  getAuth,
+  getHead,
+  getHints,
+  backfill,
+  stamp
+) {
+  const cores = await getCoresFromBatch(read, discoveryKeys)
+  const authPromises = new Array(cores.length)
+  const headPromises = new Array(cores.length)
+  const hintsPromises = new Array(cores.length)
+  const pending = []
 
-  // ensure no uncaughts
-  if (authPromise) authPromise.catch(noop)
-  if (headPromise) headPromise.catch(noop)
-  if (hintsPromise) hintsPromise.catch(noop)
+  try {
+    for (let i = 0; i < cores.length; i++) {
+      const c = cores[i]
+      if (c === null) continue
 
-  return {
-    discoveryKey,
-    core: c,
-    auth: await authPromise,
-    head: await headPromise,
-    hints: await hintsPromise
+      if (getAuth) pending.push((authPromises[i] = CoreRX.getAuth(read, c)))
+      if (getHead) pending.push((headPromises[i] = read.get(core.head(c.dataPointer))))
+      if (getHints) pending.push((hintsPromises[i] = CoreRX.getHints(read, c)))
+    }
+
+    if (pending.length > 0) read.tryFlush()
+  } catch (err) {
+    observe(pending)
+    throw err
   }
+
+  if (pending.length > 0) await Promise.all(pending)
+
+  const infos = new Array(cores.length)
+  const missing = new Map()
+
+  for (let i = 0; i < cores.length; i++) {
+    const c = cores[i]
+    if (c === null) {
+      infos[i] = null
+      continue
+    }
+
+    const rawHead = getHead ? await headPromises[i] : null
+
+    infos[i] = {
+      discoveryKey: discoveryKeys[i],
+      core: c,
+      auth: getAuth ? await authPromises[i] : null,
+      head: getHead ? decode(CORE_HEAD, rawHead) : null,
+      hints: getHints ? await hintsPromises[i] : null
+    }
+
+    if (!backfill || hasTail(infos[i].hints)) continue
+
+    // dedupe misses by data pointer; duplicate inputs share one hidden read
+    let miss = missing.get(c.dataPointer)
+    if (miss === undefined) {
+      missing.set(
+        c.dataPointer,
+        (miss = { core: c, discoveryKey: infos[i].discoveryKey, rawHead: undefined, head: null })
+      )
+    }
+    if (getHead) miss.rawHead = rawHead
+  }
+
+  const hidden = []
+
+  try {
+    for (const miss of missing.values()) {
+      if (miss.rawHead !== undefined) continue
+      miss.head = read.get(core.head(miss.core.dataPointer))
+      hidden.push(miss.head)
+    }
+
+    if (hidden.length > 0) read.tryFlush()
+  } catch (err) {
+    observe(hidden)
+    throw err
+  }
+
+  if (hidden.length > 0) await Promise.all(hidden)
+
+  const tails = new Map()
+
+  for (const [pointer, miss] of missing) {
+    const rawHead = miss.rawHead === undefined ? await miss.head : miss.rawHead
+    miss.rawHead = rawHead
+    const head = decode(CORE_HEAD, rawHead)
+    const length = head === null ? 0 : head.length
+    const tail =
+      length === 0 ? 0 : await deriveTail(length, (page) => readPage(read, pointer, page))
+    tails.set(pointer, tail)
+  }
+
+  for (let i = 0; i < infos.length; i++) {
+    const info = infos[i]
+    if (info === null || !tails.has(info.core.dataPointer) || hasTail(info.hints)) continue
+
+    if (info.hints === null) {
+      info.hints = { contiguousLength: 0, remoteContiguousLength: 0, recovering: 0 }
+    }
+
+    info.hints.tailContiguousLength = tails.get(info.core.dataPointer)
+  }
+
+  // a snapshot or read-only session only computes, its writes would reach the live db
+  if (!storage.readOnly && !storage.db.snapshotted) {
+    for (const [pointer, miss] of missing) {
+      await publishTail(storage, stamp, miss, tails.get(pointer))
+    }
+  }
+
+  return infos
+}
+
+function observe(promises) {
+  for (let i = 0; i < promises.length; i++) promises[i].catch(noop)
+}
+
+// Queue one batch on the caller's handle and await it. Keys are built as they are
+// queued; every request runs inside the try so a later synchronous failure observes
+// the promises already queued and the caller can still release the handle.
+function readAll(read, list, mapKey = (key) => key) {
+  const pending = []
+
+  try {
+    for (let i = 0; i < list.length; i++) pending.push(read.get(mapKey(list[i])))
+    if (pending.length > 0) read.tryFlush()
+  } catch (err) {
+    observe(pending)
+    throw err
+  }
+
+  return Promise.all(pending)
+}
+
+async function getCoresFromBatch(read, discoveryKeys) {
+  const values = await readAll(read, discoveryKeys, store.core)
+
+  for (let i = 0; i < values.length; i++) values[i] = decode(CORESTORE_CORE, values[i])
+  return values
+}
+
+function readPage(read, pointer, index) {
+  const promise = read.get(core.bitfield(pointer, index, 0))
+
+  try {
+    read.tryFlush()
+  } catch (err) {
+    promise.catch(noop)
+    throw err
+  }
+
+  return promise
+}
+
+// Recheck under the publication guard: the same binding and head must still be
+// current and the tail still missing. Merge only the tail into the current hints.
+async function publishTail(storage, stamp, entry, tail) {
+  const db = storage.db
+  const pointer = entry.core.dataPointer
+  const discoveryKey = entry.discoveryKey
+
+  await View.withLock(db, pointer, async () => {
+    if (View.stamp(db) !== stamp) return
+
+    const read = db.read()
+    let record = null
+    let head = null
+    let hintsBuffer = null
+
+    try {
+      ;[record, head, hintsBuffer] = await readAll(read, [
+        store.core(discoveryKey),
+        core.head(pointer),
+        core.hints(pointer)
+      ])
+    } finally {
+      read.destroy()
+    }
+
+    if (!sameCore(decode(CORESTORE_CORE, record), entry.core)) return
+    if (!sameBuffer(head, entry.rawHead)) return
+
+    const current = hintsCodec.decode(hintsBuffer)
+    if (hasTail(current)) return
+
+    const write = db.write({ autoDestroy: true })
+    write.tryPut(core.hints(pointer), hintsCodec.resolveHints(current, hintsBuffer, null, tail))
+
+    try {
+      await write.flush()
+    } catch (err) {
+      // a wrapped native read-only db exposes no flag, so its evidenced rejection of
+      // this optional write is the only one ignored; everything else still propagates
+      // shortcut: detection is by error, upgrade when rocksdb-native exposes read-only
+      if (!storage.bootstrap && isNativeReadOnlyRejection(err)) return
+      throw err
+    }
+  })
+}
+
+function isNativeReadOnlyRejection(err) {
+  if (err === null || typeof err !== 'object') return false
+  if (err.message !== 'Batch was not applied') return false
+
+  const cause = err.cause
+  return (
+    cause !== null &&
+    typeof cause === 'object' &&
+    cause.code === 'ENOSYS' &&
+    typeof cause.message === 'string' &&
+    cause.message.indexOf('Not supported operation in read only mode') === 0
+  )
+}
+
+function hasTail(hints) {
+  return hints !== null && typeof hints.tailContiguousLength === 'number'
+}
+
+function sameCore(a, b) {
+  return a !== null && a.corePointer === b.corePointer && a.dataPointer === b.dataPointer
+}
+
+function sameBuffer(a, b) {
+  if (a === null || a === undefined || b === null || b === undefined) return a === b
+  return b4a.equals(a, b)
+}
+
+function decode(enc, buffer) {
+  if (buffer === null || buffer === undefined) return null
+  return enc.decode({ start: 0, end: buffer.byteLength, buffer })
 }

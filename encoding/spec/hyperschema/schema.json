@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "schema": [
     {
       "name": "allocated",
@@ -428,6 +428,11 @@
           "name": "recovering",
           "type": "uint",
           "version": 1
+        },
+        {
+          "name": "tailContiguousLength",
+          "type": "@core/tail-contiguous-length",
+          "version": 3
         }
       ]
     },
@@ -474,6 +479,20 @@
           "required": true,
           "type": "uint",
           "version": 1
+        }
+      ]
+    },
+    {
+      "name": "tail-contiguous-length",
+      "namespace": "core",
+      "compact": true,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "value",
+          "required": true,
+          "type": "uint",
+          "version": 3
         }
       ]
     }

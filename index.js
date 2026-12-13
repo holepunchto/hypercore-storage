@@ -619,16 +619,19 @@ class CorestoreStorage {
     const recordPromise = corestoreRx.getCore(auth.discoveryKey)
     corestoreRx.tryFlush()
     const record = await recordPromise
+    const alias = record && record.alias ? record.alias : null
 
-    // only drop the alias if it still points at this core
-    const aliased = record && record.alias ? await this.getAlias(record.alias) : null
+    // getAlias can migrate a version 0 store, which must happen before the barrier
+    if (alias !== null && this.version === 0) await this._migrateStore()
 
     return View.exclusive(this.db, async () => {
+      // read the alias after earlier writes finish so a newer owner is not removed
+      const aliased = alias !== null ? await this.getAlias(alias) : null
       const tx = this.db.write({ autoDestroy: true })
 
       tx.tryDelete(store.core(auth.discoveryKey))
       if (aliased && b4a.equals(aliased, auth.discoveryKey)) {
-        tx.tryDelete(store.coreByAlias(record.alias))
+        tx.tryDelete(store.coreByAlias(alias))
       }
 
       // clear core

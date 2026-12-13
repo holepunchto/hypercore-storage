@@ -569,6 +569,10 @@ function rawHints(storage, pointer) {
   return promise
 }
 
+function rawTail(buffer) {
+  return buffer === null ? undefined : hintsCodec.decode(buffer).tailContiguousLength
+}
+
 async function putRawHints(storage, pointer, buffer) {
   const tx = storage.db.write({ autoDestroy: true })
   tx.tryPut(keys.hints(pointer), buffer)
@@ -1353,4 +1357,204 @@ test('a no-wait lifecycle section defers its callback', async (t) => {
   await section
 
   t.alike(order, ['queued', 'callback'], 'the callback stays deferred like upstream')
+})
+
+test('a published named tail is maintained through the same data pointer', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const parent = await s.createCore({ key: b4a.alloc(32, 70), discoveryKey: b4a.alloc(32, 70) })
+  const named = await parent.createSession('named', null)
+  const pointer = named.core.dataPointer
+
+  {
+    const tx = named.write()
+    tx.putBitfieldPage(0, tailPage(new Set([5, 6, 7])))
+    tx.setHead(tailHead(8))
+    await tx.flush()
+  }
+
+  t.is(await rawHints(s, pointer), null, 'a named pointer has no hints record')
+
+  const discoveryKey = b4a.alloc(32, 71)
+  const shared = await s.createCore({
+    key: b4a.alloc(32, 71),
+    discoveryKey,
+    core: { corePointer: 70, dataPointer: pointer }
+  })
+
+  t.is(
+    (await s.getInfo(discoveryKey)).hints.tailContiguousLength,
+    3,
+    'the first shared lookup publishes the named pages'
+  )
+  t.is(rawTail(await rawHints(s, pointer)), 3, 'the named data now has a published tail')
+
+  t.is(rawTail(await rawHints(s, parent.core.dataPointer)), 0, 'the parent keeps its own zero')
+  t.is(
+    (await s.getInfo(b4a.alloc(32, 70))).hints.tailContiguousLength,
+    0,
+    'the parent default stays isolated'
+  )
+
+  {
+    const tx = named.write()
+    tx.deleteBitfieldPage(0)
+    await tx.flush()
+  }
+  t.is(rawTail(await rawHints(s, pointer)), 0, 'the named clear corrects the raw tail first')
+  t.is(
+    (await s.getInfo(discoveryKey)).hints.tailContiguousLength,
+    0,
+    'a metadata lookup agrees with the clear'
+  )
+
+  {
+    const tx = named.write()
+    tx.putBitfieldPage(0, tailPage(new Set([0])))
+    tx.setHead(tailHead(1))
+    await tx.flush()
+  }
+  t.is(rawTail(await rawHints(s, pointer)), 1, 'growth from a known zero')
+
+  {
+    const tx = named.write()
+    tx.setHead(tailHead(3))
+    await tx.flush()
+  }
+  t.is(rawTail(await rawHints(s, pointer)), 0, 'a named head edit corrects the tail')
+
+  {
+    const tx = named.write()
+    tx.setHints({
+      contiguousLength: 6,
+      remoteContiguousLength: 1,
+      recovering: 0,
+      tailContiguousLength: 98
+    })
+    await tx.flush()
+  }
+  t.alike(
+    hintsCodec.decode(await rawHints(s, pointer)),
+    { contiguousLength: 6, remoteContiguousLength: 1, recovering: 0, tailContiguousLength: 0 },
+    'a named hints edit keeps its fields but cannot forge the tail'
+  )
+
+  const resumed = await parent.resumeSession('named')
+  {
+    const tx = resumed.write()
+    tx.putBitfieldPage(0, tailPage(new Set([0, 1])))
+    tx.setHead(tailHead(2))
+    await tx.flush()
+  }
+  t.is(rawTail(await rawHints(s, pointer)), 2, 'a resumed named handle maintains the tail')
+
+  await resumed.close()
+  await shared.close()
+  await named.close()
+
+  const recreated = await parent.createSession('named', null)
+  t.is(rawTail(await rawHints(s, pointer)), 0, 'a recreated named session clears the tail')
+  await recreated.close()
+
+  await parent.close()
+})
+
+test('a same-head named clear does not let a paused fill publish a stale tail', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const parent = await s.createCore({ key: b4a.alloc(32, 72), discoveryKey: b4a.alloc(32, 72) })
+  const named = await parent.createSession('named', null)
+  const pointer = named.core.dataPointer
+
+  {
+    const tx = named.write()
+    tx.putBitfieldPage(0, tailPage(new Set([5, 6, 7])))
+    tx.setHead(tailHead(8))
+    await tx.flush()
+  }
+
+  const discoveryKey = b4a.alloc(32, 73)
+  const shared = await s.createCore({
+    key: b4a.alloc(32, 73),
+    discoveryKey,
+    core: { corePointer: 72, dataPointer: pointer }
+  })
+
+  t.is(await rawHints(s, pointer), null, 'the tail is still unknown')
+
+  const { enteredPromise, release, restore } = pageGate(s, pointer)
+  const lookup = s.getInfo(discoveryKey)
+
+  try {
+    if (!(await waitForScan(t, enteredPromise, lookup))) return
+
+    const clear = named.write()
+    clear.deleteBitfieldPage(0)
+    await clear.flush()
+
+    t.is(await rawHints(s, pointer), null, 'the unknown named clear publishes nothing')
+  } finally {
+    release()
+    restore()
+  }
+
+  const info = await lookup
+  t.is(info.hints.tailContiguousLength, 3, 'the lookup keeps its snapshot answer')
+  t.is(await rawHints(s, pointer), null, 'the stale snapshot value is not installed')
+
+  const fresh = await s.getInfo(discoveryKey)
+  t.is(fresh.hints.tailContiguousLength, 0, 'the next lookup reads the cleared pages')
+  t.is(rawTail(await rawHints(s, pointer)), 0, 'and persists the real tail')
+
+  await shared.close()
+  await named.close()
+  await parent.close()
+})
+
+test('an unknown named head edit does not discard an unrelated paused fill', async (t) => {
+  const s = await create(t)
+  t.teardown(async () => {
+    await s.close()
+  })
+
+  const { core, discoveryKey, pointer } = await seedSuffixCore(s, 74)
+  const parent = await s.createCore({ key: b4a.alloc(32, 75), discoveryKey: b4a.alloc(32, 75) })
+  const named = await parent.createSession('head-only', tailHead(8))
+  const namedPointer = named.core.dataPointer
+
+  t.is(await rawHints(s, namedPointer), null, 'the named pointer has no hints record')
+
+  const { enteredPromise, release, restore } = pageGate(s, pointer)
+  const lookup = s.getInfo(discoveryKey)
+
+  try {
+    if (!(await waitForScan(t, enteredPromise, lookup))) return
+
+    const tx = named.write()
+    tx.setHead(tailHead(9))
+    await tx.flush()
+
+    t.is(await rawHints(s, namedPointer), null, 'the named head edit writes no hints')
+  } finally {
+    release()
+    restore()
+  }
+
+  const info = await lookup
+  t.is(info.hints.tailContiguousLength, 3, 'the lookup still derives the tail')
+  t.is(
+    hintsCodec.decode(await rawHints(s, pointer)).tailContiguousLength,
+    3,
+    'the unrelated fill publishes its tail'
+  )
+
+  await named.close()
+  await parent.close()
+  await core.close()
 })

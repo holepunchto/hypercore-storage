@@ -500,7 +500,8 @@ test('set and get hypercore hints', async (t) => {
     const tx = core.write()
     tx.setHints({
       contiguousLength: 2,
-      remoteContiguousLength: 1
+      remoteContiguousLength: 1,
+      tailContiguousLength: 4
     })
     await tx.flush()
   }
@@ -509,7 +510,12 @@ test('set and get hypercore hints', async (t) => {
     const rx = core.read()
     const p = rx.getHints()
     rx.tryFlush()
-    const e = { contiguousLength: 2, remoteContiguousLength: 1, recovering: 0 }
+    const e = {
+      contiguousLength: 2,
+      remoteContiguousLength: 1,
+      tailContiguousLength: 4,
+      recovering: 0
+    }
     t.alike(await p, e, 'updated hints')
   }
 })

@@ -194,7 +194,8 @@ test('atomized flow with all non-delete operations on a single core', async (t) 
   const expHints = {
     contiguousLength: 1,
     remoteContiguousLength: 0,
-    recovering: 0
+    recovering: 0,
+    tailContiguousLength: 0
   }
   const expBitfields = [b4a.from('bitfield-data-1'), null]
   const expGroup = {

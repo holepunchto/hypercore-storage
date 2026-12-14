@@ -514,21 +514,26 @@ const encoding15 = {
 // @core/hints
 const encoding16 = {
   preencode(state, m) {
-    state.end++ // max flag is 4 so always one byte
+    state.end++ // max flag is 8 so always one byte
 
     if (m.contiguousLength) c.uint.preencode(state, m.contiguousLength)
     if (m.remoteContiguousLength) c.uint.preencode(state, m.remoteContiguousLength)
     if (m.recovering) c.uint.preencode(state, m.recovering)
+    if (m.tailContiguousLength) c.uint.preencode(state, m.tailContiguousLength)
   },
   encode(state, m) {
     const flags =
-      (m.contiguousLength ? 1 : 0) | (m.remoteContiguousLength ? 2 : 0) | (m.recovering ? 4 : 0)
+      (m.contiguousLength ? 1 : 0) |
+      (m.remoteContiguousLength ? 2 : 0) |
+      (m.recovering ? 4 : 0) |
+      (m.tailContiguousLength ? 8 : 0)
 
     c.uint.encode(state, flags)
 
     if (m.contiguousLength) c.uint.encode(state, m.contiguousLength)
     if (m.remoteContiguousLength) c.uint.encode(state, m.remoteContiguousLength)
     if (m.recovering) c.uint.encode(state, m.recovering)
+    if (m.tailContiguousLength) c.uint.encode(state, m.tailContiguousLength)
   },
   decode(state) {
     const flags = c.uint.decode(state)
@@ -536,7 +541,8 @@ const encoding16 = {
     return {
       contiguousLength: (flags & 1) !== 0 ? c.uint.decode(state) : 0,
       remoteContiguousLength: (flags & 2) !== 0 ? c.uint.decode(state) : 0,
-      recovering: (flags & 4) !== 0 ? c.uint.decode(state) : 0
+      recovering: (flags & 4) !== 0 ? c.uint.decode(state) : 0,
+      tailContiguousLength: (flags & 8) !== 0 ? c.uint.decode(state) : 0
     }
   }
 }

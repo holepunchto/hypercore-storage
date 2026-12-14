@@ -429,6 +429,11 @@
           "name": "recovering",
           "type": "uint",
           "version": 1
+        },
+        {
+          "name": "tailContiguousLength",
+          "type": "uint",
+          "version": 2
         }
       ]
     },

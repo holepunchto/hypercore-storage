@@ -1,9 +1,24 @@
 const test = require('brittle')
 const b4a = require('b4a')
 const tmp = require('test-tmp')
+const rrp = require('resolve-reject-promise')
 const Storage = require('../')
-const { create, writeBlocks, readBlocks } = require('./helpers')
+const {
+  create,
+  createSeedCore,
+  writeBlocks,
+  readBlocks,
+  getHead,
+  getHints,
+  getBitfieldPages,
+  tailPage,
+  tailHead,
+  putTail,
+  interceptBatchFlush
+} = require('./helpers')
 const { core: keys } = require('../lib/keys.js')
+const { CorestoreTX } = require('../lib/tx.js')
+const hintsCodec = require('../lib/hints.js')
 
 test('make storage and core', async function (t) {
   const s = await create(t)
@@ -241,6 +256,12 @@ test('can get info from store efficiently', async function (t) {
       heads.map((x) => x.head.length),
       [0, 1, 2, 3, 4]
     )
+    t.alike(heads[2].hints, {
+      contiguousLength: 0,
+      remoteContiguousLength: 0,
+      recovering: 0,
+      tailContiguousLength: 0
+    })
   }
 
   {
@@ -252,7 +273,7 @@ test('can get info from store efficiently', async function (t) {
   }
 
   {
-    const head = await s.getInfo(dkeys[2])
+    const head = await s.getInfo(dkeys[2], { hints: false })
     t.alike(head, {
       discoveryKey: dkeys[2],
       core: head.core, // dont wanna over assert this one
@@ -350,4 +371,213 @@ test('opts are passed down', async function (t) {
 
   await c.close()
   await s.close()
+})
+
+const LEGACY_HINTS = b4a.from('07020304', 'hex')
+const LEGACY_FIELDS = { contiguousLength: 2, remoteContiguousLength: 3, recovering: 4 }
+
+function rawHints(storage, pointer) {
+  return storage.db.get(keys.hints(pointer))
+}
+
+async function rawTail(storage, pointer) {
+  const buffer = await rawHints(storage, pointer)
+  return buffer === null ? undefined : hintsCodec.decode(buffer).tailContiguousLength
+}
+
+test('legacy hints stay unknown until a default edit and survive reopen', async function (t) {
+  const dir = await tmp(t)
+  const discoveryKey = b4a.alloc(32, 85)
+  const s = new Storage(dir)
+  t.teardown(() => s.close())
+  const core = await createSeedCore(s, 85)
+  const pointer = core.core.dataPointer
+  await putTail(core, [5, 6, 7], 8)
+  await s.db.put(keys.hints(pointer), LEGACY_HINTS)
+  await createSeedCore(s, 86)
+  t.is((await s.getInfo(b4a.alloc(32, 86))).hints.tailContiguousLength, 0, 'new default is zero')
+  const before = s.db.stats.writeBatches
+  const single = await s.getInfo(discoveryKey)
+  const duplicates = (await s.getInfos([discoveryKey, discoveryKey])).map((x) => x.hints)
+  t.alike(single.hints, LEGACY_FIELDS, 'single lookup keeps legacy fields')
+  t.alike(duplicates, [LEGACY_FIELDS, LEGACY_FIELDS], 'duplicate stays unknown')
+  t.is(s.db.stats.writeBatches, before, 'reads write nothing')
+  t.ok(b4a.equals(await rawHints(s, pointer), LEGACY_HINTS), 'reads keep legacy bytes')
+  const editedFields = { contiguousLength: 6, remoteContiguousLength: 1, recovering: 0 }
+  const meta = core.write()
+  meta.setHints(editedFields)
+  await meta.flush()
+  let info = await s.getInfo(discoveryKey)
+  t.alike(info.hints, editedFields, 'hints-only edit stays unknown')
+  const beforeBlock = await rawHints(s, pointer)
+  const block = core.write()
+  block.putBlock(0, b4a.from('block'))
+  await block.flush()
+  t.ok(b4a.equals(await rawHints(s, pointer), beforeBlock), 'block-only edit leaves hints')
+  await putTail(core, [4, 5, 6, 7])
+  info = await s.getInfo(discoveryKey)
+  t.alike(info.hints, { ...editedFields, tailContiguousLength: 4 }, 'first page edit derives tail')
+  await s.close()
+  const reopened = new Storage(dir)
+  t.teardown(() => reopened.close())
+  const resumed = await reopened.resumeCore(discoveryKey)
+  t.is((await getHints(resumed)).tailContiguousLength, 4, 'resume preserves the tail')
+  await putTail(resumed, [5, 6, 7])
+  t.is((await getHints(resumed)).tailContiguousLength, 3, 'resumed default keeps deriving')
+})
+
+test('submitted writes before close keep order and derived hints', async function (t) {
+  const dir = await tmp(t)
+  const s = new Storage(dir)
+  const a = await createSeedCore(s, 42)
+  const firstBlock = a.write()
+  firstBlock.putBlock(0, b4a.from('first'))
+  const secondBlock = a.write()
+  secondBlock.putBlock(0, b4a.from('second'))
+  const page = tailPage([5, 6, 7, 8])
+  const b = await createSeedCore(s, 43)
+  const first = b.write()
+  first.putBitfieldPage(0, page)
+  first.setHead(tailHead(8))
+  const second = b.write()
+  second.setHead(tailHead(9))
+  second.setHints({ contiguousLength: 8 })
+  const flushed = await Promise.all([
+    firstBlock.flush(),
+    secondBlock.flush(),
+    first.flush(),
+    second.flush(),
+    a.close(),
+    b.close()
+  ])
+  t.alike(flushed.slice(0, 4), [true, true, true, true], 'submitted flushes resolved')
+  await s.close()
+  const reopened = new Storage(dir)
+  const resumedA = await reopened.resumeCore(b4a.alloc(32, 42))
+  t.alike(await readBlocks(resumedA, 1), [b4a.from('second')], 'later block write won')
+  const resumedB = await reopened.resumeCore(b4a.alloc(32, 43))
+  t.is((await getHead(resumedB)).length, 9, 'queued head committed')
+  const hints = await getHints(resumedB)
+  t.is(hints.contiguousLength, 8, 'queued hints committed')
+  t.is(hints.tailContiguousLength, 4, 'derived from committed page after close')
+  t.ok(b4a.equals((await getBitfieldPages(resumedB, 1))[0], page), 'earlier page committed')
+  await reopened.close()
+})
+
+test('a failed submission cannot release the predecessor order', async function (t) {
+  const s = await create(t)
+  t.teardown(() => s.close())
+  const core = await createSeedCore(s, 44)
+  const sibling = await s.resumeCore(b4a.alloc(32, 44))
+  await sibling.close()
+  const entered = rrp()
+  const gate = rrp()
+  let gated = false
+  let laterStarted = false
+  const restore = interceptBatchFlush(core.db, (batch, flush) => {
+    if (gated) {
+      laterStarted = true
+      return flush()
+    }
+    gated = true
+    entered.resolve()
+    return gate.promise.then(flush)
+  })
+  const flushes = []
+  try {
+    const first = core.write()
+    first.putBlock(0, b4a.from('first'))
+    const firstFlush = first.flush()
+    flushes.push(firstFlush)
+    await Promise.race([entered.promise, firstFlush])
+    t.ok(gated, 'first physical flush intercepted')
+    const middle = sibling.write()
+    middle.putBlock(0, b4a.from('middle'))
+    await t.exception(middle.flush(), /RocksDB session is closed/)
+    const later = core.write()
+    later.putBlock(0, b4a.from('second'))
+    flushes.push(later.flush())
+    await new Promise((resolve) => setImmediate(resolve))
+    t.is(laterStarted, false, 'later write waits for held predecessor')
+  } finally {
+    gate.resolve()
+    restore()
+    await Promise.allSettled(flushes)
+  }
+  t.alike(await Promise.all(flushes), [true, true], 'held and later flushes resolved')
+  t.alike(await readBlocks(core, 1), [b4a.from('second')], 'later submission committed last')
+})
+
+test('a same-batch clear drops the old tail unless reseeded', async function (t) {
+  for (const [seed, recovering, reseed] of [
+    [67, 1234, true],
+    [68, 4321, false]
+  ]) {
+    const s = await create(t)
+    t.teardown(() => s.close())
+    const core = await createSeedCore(s, seed)
+    const discoveryKey = b4a.alloc(32, seed)
+    const pointer = core.core.dataPointer
+    await putTail(core, [5, 6, 7], 8)
+    const before = s.db.stats.writeBatches
+    const view = await s._enter()
+    try {
+      const clear = new CorestoreTX(view)
+      clear.clear()
+      clear.apply()
+      if (reseed) await s._create(view, { key: b4a.alloc(32, seed), discoveryKey })
+      await s._flushRecovering(recovering, view, [discoveryKey])
+    } finally {
+      await s._exit()
+    }
+    t.is(s.db.stats.writeBatches, before + 1, 'one physical batch')
+    const hints = hintsCodec.decode(await rawHints(s, pointer))
+    t.alike(
+      [hints.tailContiguousLength, hints.recovering],
+      [reseed ? 0 : undefined, recovering],
+      reseed ? 'seed wins over rewrite' : 'clear drops tail'
+    )
+  }
+})
+
+test('a shared named tail is maintained through the same data pointer', async function (t) {
+  const s = await create(t)
+  t.teardown(() => s.close())
+  const parentKey = b4a.alloc(32, 70)
+  const parent = await s.createCore({ key: parentKey, discoveryKey: parentKey })
+  const named = await parent.createSession('named', null)
+  const pointer = named.core.dataPointer
+  await putTail(named, [5, 6, 7], 8)
+  const discoveryKey = b4a.alloc(32, 71)
+  const ptrs = { corePointer: 70, dataPointer: pointer }
+  const shared = await s.createCore({ key: discoveryKey, discoveryKey, core: ptrs })
+  t.is((await s.getInfo(discoveryKey)).hints, null, 'read does not publish named tail')
+  t.is(await rawHints(s, pointer), null, 'reads leave named pointer private')
+  const seed = shared.write()
+  seed.setHead(tailHead(8))
+  await seed.flush()
+  t.is(await rawTail(s, pointer), 3, 'default write establishes shared tail')
+  t.is((await s.getInfo(parentKey)).hints.tailContiguousLength, 0, 'parent stays isolated')
+  const clear = named.write()
+  clear.deleteBitfieldPage(0)
+  await clear.flush()
+  t.is(await rawTail(s, pointer), 0, 'named clear corrects raw tail')
+  await putTail(named, [0], 1)
+  t.is(await rawTail(s, pointer), 1, 'growth from known zero')
+  const head = named.write()
+  head.setHead(tailHead(3))
+  await head.flush()
+  t.is(await rawTail(s, pointer), 0, 'named head edit corrects tail')
+  const fields = { contiguousLength: 6, remoteContiguousLength: 1, recovering: 0 }
+  const hintsTx = named.write()
+  hintsTx.setHints({ ...fields, tailContiguousLength: 98 })
+  await hintsTx.flush()
+  const stored = hintsCodec.decode(await rawHints(s, pointer))
+  t.alike(stored, { ...fields, tailContiguousLength: 0 }, 'named hints cannot forge tail')
+  const resumed = await parent.resumeSession('named')
+  await putTail(resumed, [0, 1], 2)
+  t.is(await rawTail(s, pointer), 2, 'resumed named handle keeps tail')
+  await Promise.all([resumed.close(), shared.close(), named.close()])
+  await parent.createSession('named', null)
+  t.is(await rawTail(s, pointer), 0, 'recreated session clears tail')
 })

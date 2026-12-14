@@ -4,6 +4,7 @@ const Storage = require('../../')
 
 module.exports = {
   createCore,
+  createSeedCore,
   create,
   toArray,
   writeBlocks,
@@ -15,7 +16,11 @@ module.exports = {
   getDependency,
   getHints,
   getUserData,
-  getBitfieldPages
+  getBitfieldPages,
+  tailPage,
+  tailHead,
+  putTail,
+  interceptBatchFlush
 }
 
 async function createCore(t) {
@@ -31,6 +36,10 @@ async function createCore(t) {
   })
 
   return core
+}
+
+function createSeedCore(storage, seed) {
+  return storage.createCore({ key: b4a.alloc(32, seed), discoveryKey: b4a.alloc(32, seed) })
 }
 
 async function create(t) {
@@ -101,6 +110,48 @@ async function getHints(core) {
   const p = rx.getHints()
   rx.tryFlush()
   return await p
+}
+
+function tailPage(bits) {
+  const page = b4a.alloc(4096)
+  for (const bit of bits) page[bit >> 3] |= 1 << (bit & 7)
+  return page
+}
+
+function tailHead(length) {
+  return { fork: 0, length, rootHash: b4a.alloc(32), signature: null }
+}
+
+async function putTail(core, bits, length) {
+  const tx = core.write()
+  tx.putBitfieldPage(0, tailPage(bits))
+  if (length !== undefined) tx.setHead(tailHead(length))
+  await tx.flush()
+}
+
+function interceptBatchFlush(db, onFlush) {
+  const write = db.write.bind(db)
+  db.write = (opts) => {
+    const batch = write(opts)
+    const flush = batch.flush.bind(batch)
+    const destroy = batch.destroy.bind(batch)
+    const cleanup = () => {
+      delete batch.flush
+      delete batch.destroy
+    }
+    batch.flush = () => {
+      cleanup()
+      return onFlush(batch, flush)
+    }
+    batch.destroy = () => {
+      cleanup()
+      return destroy()
+    }
+    return batch
+  }
+  return () => {
+    db.write = write
+  }
 }
 
 async function getUserData(core, key) {

@@ -1,8 +1,21 @@
 const test = require('brittle')
 const b4a = require('b4a')
-const { createCore, create, writeBlocks, readBlocks } = require('./helpers')
+const {
+  createCore,
+  createSeedCore,
+  create,
+  writeBlocks,
+  readBlocks,
+  getHead,
+  getHints,
+  getBitfieldPages,
+  tailPage,
+  tailHead,
+  putTail
+} = require('./helpers')
 
 const HypercoreStorage = require('../')
+const { deriveTail } = require('../lib/tail.js')
 const { core: keys } = require('../lib/keys.js')
 
 test('read and write hypercore blocks', async (t) => {
@@ -470,7 +483,9 @@ test('core - deleteBatches()', async (t) => {
       'batch 2 has batch 1 & core as dep'
     )
 
+    const before = core.db.stats.writeBatches
     await core.deleteSessions()
+    t.is(core.db.stats.writeBatches - before, 1, 'deleteSessions uses one physical batch')
 
     const rx = core.read()
     const sessionsPromise = rx.getSessions()
@@ -493,7 +508,11 @@ test('set and get hypercore hints', async (t) => {
     const rx = core.read()
     const p = rx.getHints()
     rx.tryFlush()
-    t.alike(await p, null, 'No hints on init core')
+    t.alike(
+      await p,
+      { contiguousLength: 0, remoteContiguousLength: 0, recovering: 0, tailContiguousLength: 0 },
+      'new core is seeded with a known zero tail'
+    )
   }
 
   {
@@ -509,9 +528,75 @@ test('set and get hypercore hints', async (t) => {
     const rx = core.read()
     const p = rx.getHints()
     rx.tryFlush()
-    const e = { contiguousLength: 2, remoteContiguousLength: 1, recovering: 0 }
+    const e = {
+      contiguousLength: 2,
+      remoteContiguousLength: 1,
+      recovering: 0,
+      tailContiguousLength: 0
+    }
     t.alike(await p, e, 'updated hints')
   }
+})
+
+const PAGE = 32768
+
+async function tailResult(length, pages = [], previous = null) {
+  const reads = []
+  const getPage = (page) => {
+    reads.push(page)
+    return pages[page] || null
+  }
+  return { tail: await deriveTail(length, getPage, previous), reads }
+}
+
+test('deriveTail reads edge cases', async (t) => {
+  t.alike(await tailResult(0), { tail: 0, reads: [] }, 'empty core')
+  t.alike(await tailResult(5), { tail: 0, reads: [0] }, 'missing page')
+  t.alike(await tailResult(20, [b4a.from([0x01])]), { tail: 0, reads: [0] }, 'short page')
+  t.alike(await tailResult(3, [b4a.from([0x05])]), { tail: 1, reads: [0] }, 'partial byte')
+  const boundary = [tailPage([32767]), tailPage([0, 1, 2, 3, 4, 5, 6, 7])]
+  t.alike(await tailResult(32770, boundary), { tail: 3, reads: [1, 0] }, 'crosses a page boundary')
+})
+
+test('deriveTail reuses cached suffixes and gaps', async (t) => {
+  const full = b4a.alloc(4096, 0xff)
+  const tiny = b4a.from([0x03])
+  const previous = { length: PAGE * 3, tail: PAGE * 3, touched: [] }
+  let result = await tailResult(PAGE * 3 + 2, { 3: tiny }, previous)
+  t.alike(result, { tail: PAGE * 3 + 2, reads: [3] }, 'appended page only')
+  result = await tailResult(PAGE * 4 + 2, { 3: full, 4: tiny }, previous)
+  t.alike(result, { tail: PAGE * 4 + 2, reads: [4, 3] }, 'appends across a page')
+  result = await tailResult(50, [], { length: 100, tail: 100, touched: [] })
+  t.alike(result, { tail: 50, reads: [] }, 'truncated unchanged suffix')
+
+  const pages = [b4a.from([0x1b])]
+  result = await tailResult(5, pages, { length: 5, tail: 2, touched: [] })
+  t.alike(result, { tail: 2, reads: [] }, 'untouched cached gap')
+  result = await tailResult(5, pages, { length: 5, tail: 2, touched: [[0, 1]] })
+  t.alike(result, { tail: 2, reads: [0] }, 'rewritten cached gap')
+  result = await tailResult(5, pages, { length: 5, tail: 5, touched: [[0, 1]] })
+  t.alike(result, { tail: 2, reads: [0] }, 'cleared bit')
+
+  const touched = [
+    [1, 2],
+    [2, 3]
+  ]
+  const base = { length: PAGE * 4, tail: PAGE * 4, touched }
+  result = await tailResult(PAGE * 4, { 1: full }, base)
+  t.alike(result, { tail: PAGE, reads: [2] }, 'adjacent touched ranges share a gap')
+  result = await tailResult(PAGE * 4, { 1: full, 2: full }, base)
+  t.alike(result, { tail: PAGE * 4, reads: [2, 1] }, 'adjacent ranges stay set')
+  const lower = b4a.alloc(4096, 0xff)
+  lower[0] = 0xdf
+  const gapPages = { 10: full, 11: lower, 1000: b4a.from([0x03]) }
+  const length = PAGE * 1000 + 1
+  const spans = [
+    [10, 12],
+    [1000, 1001]
+  ]
+  const gapPrevious = { length, tail: length, touched: spans }
+  result = await tailResult(length + 1, gapPages, gapPrevious)
+  t.alike(result, { tail: PAGE * 989 - 4, reads: [1000, 11] }, 'far-separated ranges append')
 })
 
 test('set and get hypercore userdata', async (t) => {
@@ -792,6 +877,7 @@ test('cannot create sessions on snapshot', async (t) => {
   const snap = core.snapshot()
 
   await t.exception(async () => await snap.createSession(), /Cannot open core tx on snapshot/)
+  await t.exception(async () => await snap.deleteSessions(), /Cannot open core tx on snapshot/)
 })
 
 test('can resume a snapshot session, and that session is a snapshot too', async (t) => {
@@ -1087,8 +1173,8 @@ test('compact core reclaims space of cleared blocks', async (t) => {
     discoveryKey: b4a.alloc(32)
   })
 
-  const start = keys.data(core.core.dataPointer)
-  const end = keys.data(core.core.dataPointer + 1)
+  const start = keys.block(core.core.dataPointer, 0)
+  const end = keys.block(core.core.dataPointer, Infinity)
 
   await writeBlocks(core, 2)
   await s.db.flush()
@@ -1112,4 +1198,112 @@ test('compact core reclaims space of cleared blocks', async (t) => {
 
   await core.close()
   await s.close()
+})
+
+async function putLegacyHints(core) {
+  const tx = core.db.write({ autoDestroy: true })
+  tx.tryPut(keys.hints(core.core.dataPointer), b4a.from('07020304', 'hex'))
+  await tx.flush()
+}
+
+function createPinnedCore(s, seed, corePointer, dataPointer = corePointer) {
+  const key = b4a.alloc(32, seed)
+  return s.createCore({ key, discoveryKey: key, core: { corePointer, dataPointer } })
+}
+
+test('default tail is seeded, reused and preserved through recovery', async (t) => {
+  const s = await create(t)
+  t.teardown(() => s.close())
+  const explicit = await createPinnedCore(s, 32, 7, 0)
+  const page = tailPage([5, 6, 7])
+  const tx = explicit.write()
+  tx.putBitfieldPage(0, page)
+  tx.setHead(tailHead(8))
+  tx.setHints({ contiguousLength: 5, remoteContiguousLength: 2, recovering: 0 })
+  await tx.flush()
+  const before = await getHints(explicit)
+  t.is(before.tailContiguousLength, 3, 'explicit pointer holds a positive tail')
+  const implicit = await createSeedCore(s, 33)
+  t.is(implicit.core.dataPointer, explicit.core.dataPointer, 'implicit creation reuses the pointer')
+  t.is(implicit.core.corePointer === explicit.core.corePointer, false, 'pointers stay distinct')
+  const infos = await s.getInfos([b4a.alloc(32, 32), b4a.alloc(32, 33)])
+  const reused = infos.map((info) => info.hints)
+  t.alike(reused, [before, before], 'reuse keeps the hints')
+  t.is((await getHead(explicit)).length, 8, 'reuse keeps head')
+  t.ok(b4a.equals((await getBitfieldPages(explicit, 1))[0], page), 'reuse keeps page')
+  const zero = await getHints(await createSeedCore(s, 21))
+  t.is(zero.tailContiguousLength, 0, 'new default tail zero')
+  const missing = await createPinnedCore(s, 30, 10)
+  t.is(await getHints(missing), null, 'explicit pointer starts unknown')
+  await putTail(missing, [0, 1, 2, 3, 4, 5, 6, 7], 8)
+  t.alike(await getHints(missing), { ...zero, tailContiguousLength: 8 }, 'first mutation tail')
+  await putTail(missing, [0, 1, 2, 4, 5, 6, 7])
+  t.alike(await getHints(missing), { ...zero, tailContiguousLength: 4 }, 'later mutation tail')
+  const legacy = await createPinnedCore(s, 29, 9)
+  await putLegacyHints(legacy)
+  await s.setRecovering()
+  const kept = await getHints(explicit)
+  t.ok(kept.tailContiguousLength === 3 && kept.recovering > 0, 'tail kept through recovering')
+  const legacyHints = await getHints(legacy)
+  t.is(legacyHints.contiguousLength, 2, 'legacy fields kept')
+  t.ok(!('tailContiguousLength' in legacyHints) && legacyHints.recovering > 0, 'legacy unknown')
+  await putTail(explicit, [4, 5, 6, 7])
+  t.is((await getHints(explicit)).tailContiguousLength, 4, 'later writes derive')
+})
+
+test('default tail follows committed state and ordered page changes', async (t) => {
+  const s = await create(t)
+  t.teardown(() => s.close())
+  const core = await createSeedCore(s, 23)
+  const tail = async () => (await getHints(core)).tailContiguousLength
+  await putTail(core, [5, 6, 7], 8)
+  t.is(await tail(), 3, 'suffix')
+  await putTail(core, [4, 5, 6, 7])
+  t.is(await tail(), 4, 'page extension')
+  const baseHints = { contiguousLength: 8, remoteContiguousLength: 0, recovering: 0 }
+  let tx = core.write()
+  tx.setHints({ ...baseHints, tailContiguousLength: 99 })
+  await tx.flush()
+  t.is(await tail(), 4, 'supplied stale tail ignored')
+  tx = core.write()
+  tx.setHints(baseHints)
+  await tx.flush()
+  t.is(await tail(), 4, 'omitted tail preserved')
+  await putTail(core, [4, 5, 7])
+  t.is(await tail(), 1, 'sparse clear')
+  tx = core.write()
+  tx.setHead(tailHead(9))
+  await tx.flush()
+  t.is(await tail(), 0, 'extended head')
+  tx = core.write()
+  tx.deleteHead()
+  await tx.flush()
+  t.is(await tail(), 0, 'deleted head')
+  await putTail(core, [0, 1, 2, 3, 4, 5, 6, 7], 8)
+  const before = core.db.stats.writeBatches
+  tx = core.write()
+  tx.putBitfieldPage(0, tailPage([1, 2]))
+  tx.deleteBitfieldPageRange(0, -1)
+  tx.putBitfieldPage(0, tailPage([0, 1, 2, 3]))
+  tx.putBitfieldPage(0, tailPage([2, 3]))
+  tx.setHead(tailHead(4))
+  tx.setHints({ contiguousLength: 4 })
+  await tx.flush()
+  t.is(core.db.stats.writeBatches - before, 1, 'page, head and hints share one batch')
+  t.ok(b4a.equals((await getBitfieldPages(core, 1))[0], tailPage([2, 3])), 'last put wins')
+  t.is(await tail(), 2, 'ordered overlay derives the final page')
+})
+
+test('tail reads non-byte typed array bitfield pages as raw bytes', async (t) => {
+  const core = await createCore(t)
+  const page = new Uint32Array(new ArrayBuffer(4096 + 4), 4, 1024)
+  new Uint8Array(page.buffer, page.byteOffset, page.byteLength)[1] = 1
+  const tx = core.write()
+  tx.putBitfieldPage(0, page)
+  tx.setHead(tailHead(9))
+  await tx.flush()
+  const [stored] = await getBitfieldPages(core, 1)
+  const bytes = new Uint8Array(stored.buffer, stored.byteOffset, stored.byteLength)
+  t.is(bytes[1], 1, 'stored byte matches input views')
+  t.is((await getHints(core)).tailContiguousLength, 1, 'tail counts stored bit')
 })

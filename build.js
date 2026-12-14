@@ -355,6 +355,10 @@ core.register({
     {
       name: 'recovering',
       type: 'uint'
+    },
+    {
+      name: 'tailContiguousLength',
+      type: '@core/tail-contiguous-length'
     }
   ]
 })
@@ -393,6 +397,18 @@ core.register({
     },
     {
       name: 'length',
+      type: 'uint',
+      required: true
+    }
+  ]
+})
+
+core.register({
+  name: 'tail-contiguous-length',
+  compact: true,
+  fields: [
+    {
+      name: 'value',
       type: 'uint',
       required: true
     }

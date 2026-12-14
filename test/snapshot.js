@@ -82,6 +82,7 @@ test('snapshots immutable (all operations)', async (t) => {
   await writeBlocks(core, 2)
 
   const snap = core.snapshot()
+  const before = await getHints(core)
 
   {
     await writeBlocks(core, 2, { start: 2 })
@@ -150,8 +151,8 @@ test('snapshots immutable (all operations)', async (t) => {
   t.not(await getDependency(core), null, 'sanity check (core itself got updated)')
   t.alike(await getDependency(snap), null, 'dependency unchanged')
 
-  t.not(await getHints(core), null, 'sanity check (core itself got updated)')
-  t.alike(await getHints(snap), null, 'hints unchanged')
+  t.is((await getHints(core)).contiguousLength, 1, 'sanity check (hints updated)')
+  t.alike(await getHints(snap), before, 'hints unchanged')
 
   t.not(await getUserData(core, 'key'), null, 'sanity check (core itself got updated)')
   t.alike(await getUserData(snap, 'key'), null, 'userdata unchanged')

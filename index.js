@@ -66,12 +66,15 @@ class Atom {
   async flush() {
     if (this.flushing) throw new Error('Atom already flushing')
     this.flushing = true
+    let committed = false
 
     try {
       const plen = this.preflushes.length
       for (let i = 0; i < plen; i++) this.preflushes[i]()
 
-      await View.flush(this.view.changes, this.db)
+      await View.flush(this.view.changes, this.db, this.view.owners)
+      this.view.reset()
+      committed = true
 
       const promises = []
       const len = this.flushes.length // in case of reentry
@@ -79,20 +82,23 @@ class Atom {
 
       await Promise.all(promises)
     } finally {
-      this.view.reset()
+      if (!committed) this.view.reset()
       this.flushing = false
       if (this.flushedPromise !== null) this._resolve()
     }
   }
 }
 
+const DEFAULT_CORE = Symbol('default-core')
+
 class HypercoreStorage {
-  constructor(store, db, treeCache, core, view, atom) {
+  constructor(store, db, treeCache, core, view, atom, isDefault = false) {
     this.store = store
     this.db = db
     this.core = core
     this.view = view
     this.atom = atom
+    this[DEFAULT_CORE] = isDefault
 
     this.view.readStart()
     this.treeCache = treeCache
@@ -208,7 +214,8 @@ class HypercoreStorage {
       this.treeCache,
       this.core,
       this.view.snapshot(),
-      this.atom
+      this.atom,
+      this[DEFAULT_CORE]
     )
   }
 
@@ -230,7 +237,8 @@ class HypercoreStorage {
       this.treeCache,
       this.core,
       atom.view,
-      atom
+      atom,
+      this[DEFAULT_CORE]
     )
   }
 
@@ -370,7 +378,7 @@ class HypercoreStorage {
       dependencies: this._addDependency(null)
     }
 
-    const coreTx = new CoreTX(core, this.db, atom.view, [])
+    const coreTx = new CoreTX(core, this.db, atom.view, [], this[DEFAULT_CORE])
 
     if (length > 0) coreTx.setHead(head)
 
@@ -405,26 +413,41 @@ class HypercoreStorage {
   }
 
   async deleteSessions() {
-    const rx = this.read()
-    const existingSessionsPromise = rx.getSessions()
-    rx.tryFlush()
-
-    const existingSessions = await existingSessionsPromise
-
-    // Remove batches
+    const clearGeneration = View.clearGeneration(this.db)
     const coreTx = this.write()
     coreTx.setSessions([]) // Clear sessions record
-    await coreTx.flush()
 
-    const tx = this.db.write({ autoDestroy: true })
+    return await View.exclusive(this.db, async () => {
+      if (View.clearGeneration(this.db) !== clearGeneration) return
 
-    for (const { dataPointer } of existingSessions) {
-      const start = core.data(dataPointer)
-      const end = core.data(dataPointer + 1)
-      tx.tryDeleteRange(start, end)
-    }
+      const rx = this.read()
+      const existingSessionsPromise = rx.getSessions()
+      rx.tryFlush()
 
-    await tx.flush()
+      const existingSessions = await existingSessionsPromise
+      const ranges = []
+      for (const { dataPointer } of existingSessions) {
+        ranges.push([core.data(dataPointer), core.data(dataPointer + 1)])
+      }
+
+      if (this.atom) {
+        await coreTx.flush()
+        if (ranges.length === 0) return
+      }
+
+      const tx = this.db.write({ autoDestroy: true })
+      if (!this.atom) {
+        const changes = coreTx.changes
+        coreTx.changes = null
+        for (const [key, value, end] of changes) {
+          if (end !== null) tx.tryDeleteRange(key, end)
+          else if (value !== null) tx.tryPut(key, value)
+          else tx.tryDelete(key)
+        }
+      }
+      for (const [start, end] of ranges) tx.tryDeleteRange(start, end)
+      await tx.flush()
+    })
   }
 
   read(fork = -1) {
@@ -435,7 +458,7 @@ class HypercoreStorage {
   }
 
   write() {
-    return new CoreTX(this.core, this.db, this.atom ? this.view : null, [])
+    return new CoreTX(this.core, this.db, this.atom ? this.view : null, [], this[DEFAULT_CORE])
   }
 
   fsyncsNeeded() {
@@ -591,51 +614,51 @@ class CorestoreStorage {
   }
 
   async deleteCore(ptr) {
-    const rx = new CoreRX(ptr, this.db, EMPTY, this.treeCache, this.stats, -1)
+    const clearGeneration = View.clearGeneration(this.db)
+    if (this.version === 0) await this._migrateStore()
 
-    const authPromise = rx.getAuth()
-    const sessionsPromise = rx.getSessions()
+    return View.exclusive(this.db, async () => {
+      if (View.clearGeneration(this.db) !== clearGeneration) return
 
-    rx.tryFlush()
+      const auth = await CoreRX.getAuth(this.db, ptr)
 
-    const auth = await authPromise
-    const sessions = await sessionsPromise
+      // no core stored here
+      if (auth === null) return
 
-    // no core stored here
-    if (!auth) return
+      const discoveryKey = auth.discoveryKey
+      const storeRx = new CorestoreRX(this.db, EMPTY)
+      const recordPromise = storeRx.getCore(discoveryKey)
+      storeRx.tryFlush()
 
-    const corestoreRx = new CorestoreRX(this.db, EMPTY)
-    const recordPromise = corestoreRx.getCore(auth.discoveryKey)
-    corestoreRx.tryFlush()
-    const record = await recordPromise
+      const rx = new CoreRX(ptr, this.db, EMPTY, this.treeCache, this.stats, -1)
+      const sessionsPromise = rx.getSessions()
+      rx.tryFlush()
 
-    // only drop the alias if it still points at this core
-    const aliased = record && record.alias ? await this.getAlias(record.alias) : null
+      const [liveRecord, sessions] = await Promise.all([recordPromise, sessionsPromise])
+      if (!sameCore(liveRecord, ptr)) return
 
-    const tx = this.db.write({ autoDestroy: true })
+      const aliased = liveRecord.alias
+        ? await this.db.get(store.coreByAlias(liveRecord.alias))
+        : null
 
-    tx.tryDelete(store.core(auth.discoveryKey))
-    if (aliased && b4a.equals(aliased, auth.discoveryKey)) {
-      tx.tryDelete(store.coreByAlias(record.alias))
-    }
+      const tx = this.db.write({ autoDestroy: true })
 
-    // clear core
-    const start = core.core(ptr.corePointer)
-    const end = core.core(ptr.corePointer + 1)
-    tx.tryDeleteRange(start, end)
-
-    // clear the default session's data, the sessions below only list named ones
-    tx.tryDeleteRange(core.data(ptr.dataPointer), core.data(ptr.dataPointer + 1))
-
-    if (sessions) {
-      for (const { dataPointer } of sessions) {
-        const start = core.data(dataPointer)
-        const end = core.data(dataPointer + 1)
-        tx.tryDeleteRange(start, end)
+      tx.tryDelete(store.core(discoveryKey))
+      if (aliased !== null && b4a.equals(aliased, discoveryKey)) {
+        tx.tryDelete(store.coreByAlias(liveRecord.alias))
       }
-    }
 
-    return tx.flush()
+      tx.tryDeleteRange(core.core(ptr.corePointer), core.core(ptr.corePointer + 1))
+      tx.tryDeleteRange(core.data(ptr.dataPointer), core.data(ptr.dataPointer + 1))
+
+      if (sessions) {
+        for (const { dataPointer } of sessions) {
+          tx.tryDeleteRange(core.data(dataPointer), core.data(dataPointer + 1))
+        }
+      }
+
+      return tx.flush()
+    })
   }
 
   static isCoreStorage(db) {
@@ -780,7 +803,7 @@ class CorestoreStorage {
 
     if (this.enters === 0 || this.view.size() > 128) {
       try {
-        await View.flush(this.view.changes, this.db)
+        await View.flush(this.view.changes, this.db, this.view.owners)
         this.flushing.resolve()
       } catch (err) {
         this.flushing.reject(err)
@@ -1172,7 +1195,15 @@ class CorestoreStorage {
       dataPointer = dependency.dataPointer
     }
 
-    const result = new HypercoreStorage(this, this.db.session(), this.treeCache, core, EMPTY, null)
+    const result = new HypercoreStorage(
+      this,
+      this.db.session(),
+      this.treeCache,
+      core,
+      EMPTY,
+      null,
+      true
+    )
 
     if (version < VERSION) await this._migrateCore(result, discoveryKey, version, create)
     return result
@@ -1191,8 +1222,8 @@ class CorestoreStorage {
 
     rx.tryFlush()
 
-    let [core, head] = await Promise.all([corePromise, headPromise])
-    if (core) return this._resumeFromPointers(view, discoveryKey, true, core)
+    let [record, head] = await Promise.all([corePromise, headPromise])
+    if (record) return this._resumeFromPointers(view, discoveryKey, true, record)
 
     if (head === null) head = initStoreHead()
     if (head.defaultDiscoveryKey === null) head.defaultDiscoveryKey = discoveryKey
@@ -1200,10 +1231,10 @@ class CorestoreStorage {
     const corePointer = ptrs ? ptrs.corePointer : head.cores++
     const dataPointer = ptrs ? ptrs.dataPointer : head.datas++
 
-    core = { version: VERSION, corePointer, dataPointer, alias }
+    record = { version: VERSION, corePointer, dataPointer, alias }
 
     tx.setHead(head)
-    tx.putCore(discoveryKey, core)
+    tx.putCore(discoveryKey, record)
     if (alias) tx.putCoreByAlias(alias, discoveryKey)
 
     const ptr = { corePointer, dataPointer, dependencies: [] }
@@ -1223,9 +1254,13 @@ class CorestoreStorage {
       }
     }
 
+    if (!ptrs) {
+      tx.changes.push([core.hints(dataPointer), null, null, { pointer: dataPointer, kind: 'seed' }])
+    }
+
     tx.apply()
 
-    return new HypercoreStorage(this, this.db.session(), this.treeCache, ptr, EMPTY, null)
+    return new HypercoreStorage(this, this.db.session(), this.treeCache, ptr, EMPTY, null, true)
   }
 
   async createCore(data) {
@@ -1351,7 +1386,7 @@ function createColumnFamily(db, opts = {}) {
     blobDirectWritePartitions
   })
 
-  return db.columnFamily(col)
+  return db.columnFamily(db.opened ? COLUMN_FAMILY : col)
 }
 
 function getLastDependency(storage) {
@@ -1448,4 +1483,8 @@ async function getInfoFromBatch(db, c, discoveryKey, getAuth, getHead, getHints)
     head: await headPromise,
     hints: await hintsPromise
   }
+}
+
+function sameCore(a, b) {
+  return a !== null && a.corePointer === b.corePointer && a.dataPointer === b.dataPointer
 }

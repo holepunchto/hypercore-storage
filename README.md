@@ -90,7 +90,13 @@ Returns the core this has a dependency on.
 
 #### `await rx.getHints()`
 
-Returns the various storage/replication hints.
+Returns the various storage/replication hints, including an optional `tailContiguousLength`:
+consecutive locally available blocks ending at the committed head (`0` when the last block
+is missing). New empty default cores store `0`; older records omit it, meaning unknown, and
+`getInfo`/`getInfos` return stored hints without computing or persisting missing tails. The
+first committed default head or bitfield change establishes the tail; hints-only and
+block-only changes leave an unknown tail unknown. Every writer sharing a store must support
+the field, since older writers would drop it; writable downgrades are not supported.
 
 #### `await rx.getBlock(index)`
 

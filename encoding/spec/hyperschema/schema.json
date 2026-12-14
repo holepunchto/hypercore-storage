@@ -433,7 +433,7 @@
         {
           "name": "tailContiguousLength",
           "type": "uint",
-          "version": 2
+          "version": 1
         }
       ]
     },

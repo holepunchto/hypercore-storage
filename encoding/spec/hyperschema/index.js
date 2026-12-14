@@ -52,11 +52,10 @@ const encoding1 = {
     if (m.defaultDiscoveryKey) c.fixed32.encode(state, m.defaultDiscoveryKey)
   },
   decode(state) {
-    const v = c.uint.decode(state)
     const flags = c.uint.decode(state)
 
     return {
-      version: v,
+      version: 0,
       allocated: (flags & 1) !== 0 ? encoding0.decode(state) : null,
       seed: (flags & 2) !== 0 ? c.fixed32.decode(state) : null,
       defaultDiscoveryKey: (flags & 4) !== 0 ? c.fixed32.decode(state) : null
@@ -87,14 +86,13 @@ const encoding2 = {
     if (m.defaultDiscoveryKey) c.fixed32.encode(state, m.defaultDiscoveryKey)
   },
   decode(state) {
-    const v = c.uint.decode(state)
     const r0 = c.uint.decode(state)
     const r1 = c.uint.decode(state)
     const r2 = c.uint.decode(state)
     const flags = c.uint.decode(state)
 
     return {
-      version: v,
+      version: 0,
       cores: r0,
       datas: r1,
       groups: r2,
@@ -107,8 +105,9 @@ const encoding2 = {
 // @corestore/head
 const encoding3 = {
   preencode(state, m) {
-    c.uint.preencode(state, m.version)
-    switch (m.version) {
+    const v = m.version ?? 2
+    c.uint.preencode(state, v)
+    switch (v) {
       case 0:
       case 1:
         encoding1.preencode(state, m)
@@ -121,8 +120,9 @@ const encoding3 = {
     }
   },
   encode(state, m) {
-    c.uint.encode(state, m.version)
-    switch (m.version) {
+    const v = m.version ?? 2
+    c.uint.encode(state, v)
+    switch (v) {
       case 0:
       case 1:
         encoding1.encode(state, m)
@@ -135,18 +135,18 @@ const encoding3 = {
     }
   },
   decode(state) {
-    const start = state.start
     const v = c.uint.decode(state)
-    state.start = start
     switch (v) {
       case 0:
       case 1: {
         const decoded = encoding1.decode(state)
+        decoded.version = v
         const map = external0.headLegacyMap
         return map(decoded)
       }
       case 2: {
         const decoded = encoding2.decode(state)
+        decoded.version = v
         return decoded
       }
       default:
@@ -217,10 +217,10 @@ const encoding6_enum = {
 
 // @core/hashes enum
 const encoding6 = {
-  preencode(state, m) {
+  preencode (state, m) {
     state.end++ // max enum is 0 so always one byte
   },
-  encode(state, m) {
+  encode (state, m) {
     switch (m) {
       case 'blake2b':
         c.uint.encode(state, 0)
@@ -229,12 +229,11 @@ const encoding6 = {
         throw new Error('Unknown enum')
     }
   },
-  decode(state) {
+  decode (state) {
     switch (c.uint.decode(state)) {
       case 0:
         return 'blake2b'
-      default:
-        return null
+      default: return null
     }
   }
 }
@@ -245,10 +244,10 @@ const encoding7_enum = {
 
 // @core/signatures enum
 const encoding7 = {
-  preencode(state, m) {
+  preencode (state, m) {
     state.end++ // max enum is 0 so always one byte
   },
-  encode(state, m) {
+  encode (state, m) {
     switch (m) {
       case 'ed25519':
         c.uint.encode(state, 0)
@@ -257,12 +256,11 @@ const encoding7 = {
         throw new Error('Unknown enum')
     }
   },
-  decode(state) {
+  decode (state) {
     switch (c.uint.decode(state)) {
       case 0:
         return 'ed25519'
-      default:
-        return null
+      default: return null
     }
   }
 }
@@ -486,7 +484,7 @@ const encoding15 = {
     if (version >= 2 && m.timestamp) c.uint64.preencode(state, m.timestamp)
   },
   encode(state, m) {
-    const flags = version >= 2 && m.timestamp ? 1 : 0
+    const flags = (version >= 2 && m.timestamp) ? 1 : 0
 
     c.uint.encode(state, m.fork)
     c.uint.encode(state, m.length)
@@ -508,7 +506,7 @@ const encoding15 = {
       length: r1,
       rootHash: r2,
       signature: r3,
-      timestamp: version >= 2 && (flags & 1) !== 0 ? c.uint64.decode(state) : 0
+      timestamp: (version >= 2 && (flags & 1) !== 0) ? c.uint64.decode(state) : 0
     }
   }
 }

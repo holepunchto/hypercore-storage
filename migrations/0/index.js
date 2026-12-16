@@ -455,8 +455,6 @@ async function core (core, { version, dryRun = true, gc = true }) {
     if (headerBits.get(index) === false) continue
     if (index >= head.length) continue
 
-    setBitInPage(index)
-
     batch.push(index)
     if (batch.length < 1024) continue
 
@@ -474,9 +472,14 @@ async function core (core, { version, dryRun = true, gc = true }) {
     if (!bit) continue
     if (index >= head.length) continue
 
-    setBitInPage(index)
-
     const blk = await getBlockFromFile(files.data, core, index, roots, cache)
+
+    if (blk === null) {
+      missingBlock(index)
+      continue
+    }
+
+    setBitInPage(index)
     w.putBlock(index, blk)
   }
 
@@ -538,9 +541,16 @@ async function core (core, { version, dryRun = true, gc = true }) {
 
     for (let i = 0; i < r.length; i++) {
       const index = batch[i]
+
+      if (r[i] === null) {
+        missingBlock(index)
+        continue
+      }
+
       const [offset, size] = r[i]
 
       const blk = await blocks.take(offset, size)
+      setBitInPage(index)
       tx.putBlock(index, blk)
     }
 
@@ -548,6 +558,11 @@ async function core (core, { version, dryRun = true, gc = true }) {
     if (cache.size > 16384) cache.clear()
 
     await tx.flush()
+  }
+
+  // unreadable block: a replica leaves its bit unset so peers send it again, a writable core may have the only copy
+  function missingBlock (index) {
+    if (auth.keyPair) throw new Error('Cannot migrate block ' + index + ' of writable core ' + dk)
   }
 }
 
@@ -574,7 +589,9 @@ async function getBlockFromFile (file, core, index, roots, cache) {
   const rx = core.read()
   const promise = getByteRangeFromStorage(rx, 2 * index, roots, cache)
   rx.tryFlush()
-  const [offset, size] = await promise
+  const range = await promise
+  if (range === null) return null
+  const [offset, size] = range
 
   return new Promise(function (resolve) {
     readAll(file, size, offset, function (err, buf) {
@@ -622,7 +639,7 @@ function getCached (read, cache, index) {
 async function getByteRangeFromStorage (read, index, roots, cache) {
   const promises = [getCached(read, cache, index), getByteOffsetFromStorage(read, index, roots, cache)]
   const [node, offset] = await Promise.all(promises)
-  if (!node) throw new Error('Node not found during migration: ' + index)
+  if (!node || offset === null) return null // a needed tree node is missing
   return [offset, node.size]
 }
 
@@ -654,7 +671,11 @@ async function getByteOffsetFromStorage (rx, index, roots, cache) {
     }
 
     const nodes = await Promise.all(promises)
-    for (const node of nodes) offset += node.size
+
+    for (const node of nodes) {
+      if (!node) return null
+      offset += node.size
+    }
 
     return offset
   }

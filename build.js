@@ -355,6 +355,10 @@ core.register({
     {
       name: 'recovering',
       type: 'uint'
+    },
+    {
+      name: 'tailContiguousLength',
+      type: 'uint'
     }
   ]
 })

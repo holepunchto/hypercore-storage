@@ -52,11 +52,10 @@ const encoding1 = {
     if (m.defaultDiscoveryKey) c.fixed32.encode(state, m.defaultDiscoveryKey)
   },
   decode(state) {
-    const v = c.uint.decode(state)
     const flags = c.uint.decode(state)
 
     return {
-      version: v,
+      version: 0,
       allocated: (flags & 1) !== 0 ? encoding0.decode(state) : null,
       seed: (flags & 2) !== 0 ? c.fixed32.decode(state) : null,
       defaultDiscoveryKey: (flags & 4) !== 0 ? c.fixed32.decode(state) : null
@@ -87,14 +86,13 @@ const encoding2 = {
     if (m.defaultDiscoveryKey) c.fixed32.encode(state, m.defaultDiscoveryKey)
   },
   decode(state) {
-    const v = c.uint.decode(state)
     const r0 = c.uint.decode(state)
     const r1 = c.uint.decode(state)
     const r2 = c.uint.decode(state)
     const flags = c.uint.decode(state)
 
     return {
-      version: v,
+      version: 0,
       cores: r0,
       datas: r1,
       groups: r2,
@@ -107,8 +105,9 @@ const encoding2 = {
 // @corestore/head
 const encoding3 = {
   preencode(state, m) {
-    c.uint.preencode(state, m.version)
-    switch (m.version) {
+    const v = m.version ?? 2
+    c.uint.preencode(state, v)
+    switch (v) {
       case 0:
       case 1:
         encoding1.preencode(state, m)
@@ -121,8 +120,9 @@ const encoding3 = {
     }
   },
   encode(state, m) {
-    c.uint.encode(state, m.version)
-    switch (m.version) {
+    const v = m.version ?? 2
+    c.uint.encode(state, v)
+    switch (v) {
       case 0:
       case 1:
         encoding1.encode(state, m)
@@ -135,18 +135,18 @@ const encoding3 = {
     }
   },
   decode(state) {
-    const start = state.start
     const v = c.uint.decode(state)
-    state.start = start
     switch (v) {
       case 0:
       case 1: {
         const decoded = encoding1.decode(state)
+        decoded.version = v
         const map = external0.headLegacyMap
         return map(decoded)
       }
       case 2: {
         const decoded = encoding2.decode(state)
+        decoded.version = v
         return decoded
       }
       default:
@@ -516,21 +516,26 @@ const encoding15 = {
 // @core/hints
 const encoding16 = {
   preencode(state, m) {
-    state.end++ // max flag is 4 so always one byte
+    state.end++ // max flag is 8 so always one byte
 
     if (m.contiguousLength) c.uint.preencode(state, m.contiguousLength)
     if (m.remoteContiguousLength) c.uint.preencode(state, m.remoteContiguousLength)
     if (m.recovering) c.uint.preencode(state, m.recovering)
+    if (m.tailContiguousLength) c.uint.preencode(state, m.tailContiguousLength)
   },
   encode(state, m) {
     const flags =
-      (m.contiguousLength ? 1 : 0) | (m.remoteContiguousLength ? 2 : 0) | (m.recovering ? 4 : 0)
+      (m.contiguousLength ? 1 : 0) |
+      (m.remoteContiguousLength ? 2 : 0) |
+      (m.recovering ? 4 : 0) |
+      (m.tailContiguousLength ? 8 : 0)
 
     c.uint.encode(state, flags)
 
     if (m.contiguousLength) c.uint.encode(state, m.contiguousLength)
     if (m.remoteContiguousLength) c.uint.encode(state, m.remoteContiguousLength)
     if (m.recovering) c.uint.encode(state, m.recovering)
+    if (m.tailContiguousLength) c.uint.encode(state, m.tailContiguousLength)
   },
   decode(state) {
     const flags = c.uint.decode(state)
@@ -538,7 +543,8 @@ const encoding16 = {
     return {
       contiguousLength: (flags & 1) !== 0 ? c.uint.decode(state) : 0,
       remoteContiguousLength: (flags & 2) !== 0 ? c.uint.decode(state) : 0,
-      recovering: (flags & 4) !== 0 ? c.uint.decode(state) : 0
+      recovering: (flags & 4) !== 0 ? c.uint.decode(state) : 0,
+      tailContiguousLength: (flags & 8) !== 0 ? c.uint.decode(state) : 0
     }
   }
 }

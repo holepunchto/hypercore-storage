@@ -1329,6 +1329,7 @@ function createColumnFamily(db, opts = {}) {
     blobGarbageCollectionForceThreshold = 1.0,
     writeBufferSize = 64 * 1024 * 1024,
     periodicCompactionSeconds = 0,
+    ttl = 30 * 24 * 60 * 60,
     enableBlobDirectWrite = false,
     blobDirectWritePartitions = 1
   } = opts
@@ -1347,6 +1348,7 @@ function createColumnFamily(db, opts = {}) {
     blobGarbageCollectionForceThreshold,
     writeBufferSize,
     periodicCompactionSeconds,
+    ttl,
     enableBlobDirectWrite,
     blobDirectWritePartitions
   })

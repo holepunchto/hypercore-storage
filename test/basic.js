@@ -325,6 +325,7 @@ test('opts are passed down', async function (t) {
     blobGarbageCollectionForceThreshold: 0.8,
     writeBufferSize: 32 * 1024 * 1024,
     periodicCompactionSeconds: 3600,
+    ttl: 2 * 60 * 60,
     enableBlobDirectWrite: true,
     blobDirectWritePartitions: 4,
     allowConcurrentMemtableWrite: false // required by enableBlobDirectWrite
@@ -340,6 +341,7 @@ test('opts are passed down', async function (t) {
   t.is(o.blobGarbageCollectionForceThreshold, 0.8)
   t.is(o.writeBufferSize, 32 * 1024 * 1024)
   t.is(o.periodicCompactionSeconds, 3600)
+  t.is(o.ttl, 2 * 60 * 60)
   t.is(o.enableBlobDirectWrite, true)
   t.is(o.blobDirectWritePartitions, 4)
 

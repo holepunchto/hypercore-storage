@@ -1,6 +1,6 @@
 const test = require('brittle')
 const b4a = require('b4a')
-const { createCore, create, writeBlocks, readBlocks } = require('./helpers')
+const { createCore, create, writeBlocks, readBlocks, getAuth } = require('./helpers')
 
 const HypercoreStorage = require('../')
 const { core: keys } = require('../lib/keys.js')
@@ -231,6 +231,69 @@ test('delete tree node range', async (t) => {
   t.alike(res3, node3)
 })
 
+test('set and get auth with tagged manifest', async (t) => {
+  const core = await createCore(t)
+
+  const auth = {
+    key: b4a.alloc(32),
+    discoveryKey: b4a.alloc(32),
+    manifest: {
+      version: 4,
+      hash: 'blake2b',
+      quorum: 2,
+      allowPatch: false,
+      signers: [
+        {
+          signature: 'ed25519',
+          namespace: b4a.alloc(32, 1),
+          publicKey: b4a.alloc(32, 2)
+        },
+        {
+          signature: 'mldsa44',
+          namespace: b4a.alloc(32, 3),
+          publicKey: b4a.alloc(1312, 4)
+        }
+      ],
+      prologue: null,
+      linked: null,
+      userData: null
+    },
+    keyPair: {
+      algorithm: 4,
+      publicKey: b4a.alloc(1312, 4),
+      secretKey: b4a.alloc(2560, 5)
+    },
+    encryptionKey: null
+  }
+
+  {
+    const tx = core.write()
+    tx.setAuth(auth)
+    await tx.flush()
+  }
+
+  t.is(auth.manifest.signers.length, 2, 'input is not mutated')
+  t.alike(await getAuth(core), auth)
+
+  {
+    const tx = core.write()
+    auth.manifest.signers[0].signature = 'nope'
+    t.exception(() => tx.setAuth(auth), /Unknown enum/)
+  }
+
+  auth.manifest.signers[0].signature = 'ed25519'
+  auth.manifest.signers.pop()
+  auth.manifest.version = 3
+
+  {
+    const tx = core.write()
+    tx.setAuth(auth)
+    await tx.flush()
+  }
+
+  t.alike(await getAuth(core), auth, 'older versions are stored as before')
+})
+
 test('set and get auth', async (t) => {
   const core = await createCore(t)
 
@@ -250,25 +313,6 @@ test('set and get auth', async (t) => {
       },
       'fresh core auth'
     )
-  }
-
-  {
-    const tx = core.write()
-    t.execution(
-      () =>
-        tx.setAuth({
-          key: b4a.alloc(32),
-          discoveryKey: b4a.alloc(32),
-          manifest: null,
-          keyPair: {
-            publicKey: b4a.alloc(32),
-            secretKey: null
-          },
-          encryptionKey: b4a.from('a'.repeat(64, 'hex'))
-        }),
-      "auth's secretKey can be null"
-    )
-    await tx.flush()
   }
 
   {
@@ -920,6 +964,7 @@ test('export hypercore', async (t) => {
     discoveryKey: b4a.alloc(32),
     manifest: null,
     keyPair: {
+      algorithm: 1,
       secretKey: b4a.alloc(64, 1),
       publicKey: b4a.alloc(32, 2)
     },

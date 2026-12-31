@@ -10,7 +10,7 @@ const Xache = require('xache')
 const View = require('./lib/view.js')
 const FsyncTracker = require('./lib/fsync-tracker.js')
 
-const VERSION = 2
+const VERSION = 3
 const COLUMN_FAMILY = 'corestore'
 
 const { store, core } = require('./lib/keys.js')
@@ -571,25 +571,6 @@ class CorestoreStorage {
     return this.db.compactRange(opts)
   }
 
-  async audit() {
-    for await (const { core } of this.createCoreStream()) {
-      const coreRx = new CoreRX(core, this.db, EMPTY, this.treeCache, this.stats, -1)
-      const authPromise = coreRx.getAuth()
-
-      coreRx.tryFlush()
-
-      const auth = await authPromise
-
-      if (!auth.manifest || auth.manifest.version > 0) continue
-      if (auth.manifest.linked === null) continue
-
-      auth.manifest.linked = null
-      const coreTx = new CoreTX(core, this.db, null, [])
-      coreTx.setAuth(auth)
-      await coreTx.flush()
-    }
-  }
-
   async deleteCore(ptr) {
     const rx = new CoreRX(ptr, this.db, EMPTY, this.treeCache, this.stats, -1)
 
@@ -706,8 +687,13 @@ class CorestoreStorage {
           await require('./migrations/0').store(this, target)
           break
         }
-        case 1: {
-          // implicit migration on write
+        case 1:
+        case 2: {
+          // older versions cannot read migrated cores, so mark the store before any core migrates
+          head.version = VERSION
+          const tx = new CorestoreTX(view)
+          tx.setHead(head)
+          tx.apply()
           break
         }
         default: {
@@ -738,6 +724,10 @@ class CorestoreStorage {
         }
         case 1: {
           await require('./migrations/1').core(core, target)
+          break
+        }
+        case 2: {
+          await require('./migrations/2').core(core, target)
           break
         }
         default: {
@@ -1125,7 +1115,7 @@ class CorestoreStorage {
 
     let { dataPointer, corePointer } = core
 
-    const ptr = { corePointer, dataPointer, dependencies: [] }
+    const ptr = { version: core.version, corePointer, dataPointer, dependencies: [] }
 
     while (true) {
       const rx = new CoreRX(
@@ -1153,7 +1143,7 @@ class CorestoreStorage {
   }
 
   async _resumeFromPointers(view, discoveryKey, create, { version, corePointer, dataPointer }) {
-    const core = { corePointer, dataPointer, dependencies: [] }
+    const core = { version, corePointer, dataPointer, dependencies: [] }
 
     while (true) {
       const rx = new CoreRX(

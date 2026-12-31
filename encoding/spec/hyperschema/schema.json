@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 4,
   "schema": [
     {
       "name": "allocated",
@@ -22,7 +22,7 @@
       ]
     },
     {
-      "name": "head-v1",
+      "name": "head/v1",
       "namespace": "corestore",
       "compact": false,
       "flagsPosition": 0,
@@ -45,7 +45,7 @@
       ]
     },
     {
-      "name": "head-v2",
+      "name": "head/v2",
       "namespace": "corestore",
       "compact": false,
       "flagsPosition": 3,
@@ -86,14 +86,14 @@
       "framed": false,
       "versions": [
         {
-          "type": "@corestore/head-v1",
+          "type": "@corestore/head/v1",
           "map": "headLegacyMap",
           "version": 1
         },
         {
-          "type": "@corestore/head-v2",
+          "type": "@corestore/head/v2",
           "map": null,
-          "version": 2
+          "version": 3
         }
       ]
     },
@@ -158,7 +158,8 @@
           "version": 1
         }
       ],
-      "strings": true
+      "strings": true,
+      "strict": true
     },
     {
       "name": "signatures",
@@ -170,7 +171,8 @@
           "version": 1
         }
       ],
-      "strings": true
+      "strings": true,
+      "strict": true
     },
     {
       "name": "tree-node",
@@ -199,7 +201,7 @@
       ]
     },
     {
-      "name": "signer",
+      "name": "signer/v3",
       "namespace": "core",
       "compact": true,
       "flagsPosition": -1,
@@ -225,7 +227,7 @@
       ]
     },
     {
-      "name": "prologue",
+      "name": "prologue/v3",
       "namespace": "core",
       "compact": true,
       "flagsPosition": -1,
@@ -241,11 +243,17 @@
           "required": true,
           "type": "uint",
           "version": 1
+        },
+        {
+          "name": "namespace",
+          "constant": null,
+          "type": "fixed32",
+          "version": 3
         }
       ]
     },
     {
-      "name": "manifest",
+      "name": "auth/v2/manifest",
       "namespace": "core",
       "compact": false,
       "flagsPosition": 1,
@@ -277,12 +285,12 @@
           "name": "signers",
           "required": true,
           "array": true,
-          "type": "@core/signer",
+          "type": "@core/signer/v3",
           "version": 1
         },
         {
           "name": "prologue",
-          "type": "@core/prologue",
+          "type": "@core/prologue/v3",
           "version": 1
         },
         {
@@ -299,7 +307,7 @@
       ]
     },
     {
-      "name": "keyPair",
+      "name": "keyPair/v2",
       "namespace": "core",
       "compact": true,
       "flagsPosition": -1,
@@ -319,7 +327,7 @@
       ]
     },
     {
-      "name": "group",
+      "name": "group/v2",
       "namespace": "core",
       "compact": false,
       "flagsPosition": 0,
@@ -337,7 +345,7 @@
       ]
     },
     {
-      "name": "auth",
+      "name": "auth/v2",
       "namespace": "core",
       "compact": false,
       "flagsPosition": 2,
@@ -356,12 +364,12 @@
         },
         {
           "name": "manifest",
-          "type": "@core/manifest",
+          "type": "@core/auth/v2/manifest",
           "version": 1
         },
         {
           "name": "keyPair",
-          "type": "@core/keyPair",
+          "type": "@core/keyPair/v2",
           "version": 1
         },
         {
@@ -372,7 +380,7 @@
       ]
     },
     {
-      "name": "head",
+      "name": "head/v2",
       "namespace": "core",
       "compact": false,
       "flagsPosition": 4,
@@ -403,7 +411,6 @@
         },
         {
           "name": "timestamp",
-          "required": false,
           "type": "uint64",
           "version": 2
         }
@@ -482,11 +489,424 @@
           "version": 1
         }
       ]
+    },
+    {
+      "name": "algorithm",
+      "namespace": "cryptotag",
+      "offset": 1,
+      "enum": [
+        {
+          "key": "ed25519",
+          "version": 3
+        },
+        {
+          "key": "x25519",
+          "version": 3
+        },
+        {
+          "key": "xwing",
+          "version": 3
+        },
+        {
+          "key": "mldsa44",
+          "version": 3
+        },
+        {
+          "key": "blake2b",
+          "version": 3
+        }
+      ],
+      "strings": false
+    },
+    {
+      "name": "public-key",
+      "namespace": "cryptotag",
+      "compact": true,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "algorithm",
+          "required": true,
+          "type": "@cryptotag/algorithm",
+          "version": 3
+        },
+        {
+          "name": "publicKey",
+          "required": true,
+          "type": "buffer",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "signing-key",
+      "namespace": "cryptotag",
+      "compact": true,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "algorithm",
+          "required": true,
+          "type": "@cryptotag/algorithm",
+          "version": 3
+        },
+        {
+          "name": "publicKey",
+          "required": true,
+          "type": "buffer",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "encryption-key",
+      "namespace": "cryptotag",
+      "compact": true,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "algorithm",
+          "required": true,
+          "type": "@cryptotag/algorithm",
+          "version": 3
+        },
+        {
+          "name": "publicKey",
+          "required": true,
+          "type": "buffer",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "key-pair",
+      "namespace": "cryptotag",
+      "compact": true,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "algorithm",
+          "required": true,
+          "type": "@cryptotag/algorithm",
+          "version": 3
+        },
+        {
+          "name": "publicKey",
+          "required": true,
+          "type": "buffer",
+          "version": 3
+        },
+        {
+          "name": "secretKey",
+          "required": true,
+          "type": "buffer",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "algorithm",
+      "namespace": "core",
+      "offset": 1,
+      "enum": [
+        {
+          "key": "ed25519",
+          "version": 3
+        },
+        {
+          "key": "x25519",
+          "version": 3
+        },
+        {
+          "key": "xwing",
+          "version": 3
+        },
+        {
+          "key": "mldsa44",
+          "version": 3
+        },
+        {
+          "key": "blake2b",
+          "version": 3
+        }
+      ],
+      "strings": true,
+      "strict": true
+    },
+    {
+      "name": "signer/v4",
+      "namespace": "core",
+      "compact": true,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "signature",
+          "required": true,
+          "type": "@core/algorithm",
+          "version": 3
+        },
+        {
+          "name": "publicKey",
+          "required": true,
+          "type": "buffer",
+          "version": 3
+        },
+        {
+          "name": "namespace",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "prologue",
+      "namespace": "core",
+      "compact": true,
+      "flagsPosition": 2,
+      "fields": [
+        {
+          "name": "hash",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        },
+        {
+          "name": "length",
+          "required": true,
+          "type": "uint",
+          "version": 3
+        },
+        {
+          "name": "namespace",
+          "type": "fixed32",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "manifest/v3",
+      "namespace": "core",
+      "compact": true,
+      "flagsPosition": 0,
+      "fields": [
+        {
+          "name": "hash",
+          "required": true,
+          "type": "@core/hashes",
+          "version": 3
+        },
+        {
+          "name": "quorum",
+          "required": true,
+          "type": "uint",
+          "version": 3
+        },
+        {
+          "name": "allowPatch",
+          "type": "bool",
+          "version": 3
+        },
+        {
+          "name": "signers",
+          "required": true,
+          "array": true,
+          "type": "@core/signer/v3",
+          "version": 3
+        },
+        {
+          "name": "prologue",
+          "type": "@core/prologue/v3",
+          "version": 3
+        },
+        {
+          "name": "linked",
+          "array": true,
+          "type": "fixed32",
+          "version": 3
+        },
+        {
+          "name": "userData",
+          "type": "buffer",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "manifest/v0",
+      "namespace": "core",
+      "external": "manifestV0"
+    },
+    {
+      "name": "manifest",
+      "namespace": "core",
+      "framed": true,
+      "versions": [
+        {
+          "type": "@core/manifest/v0",
+          "map": null,
+          "version": 0
+        },
+        {
+          "type": "@core/manifest/v3",
+          "map": null,
+          "version": 3
+        },
+        {
+          "type": "@core/manifest/v4",
+          "map": null,
+          "version": 4
+        }
+      ]
+    },
+    {
+      "name": "manifest/v4",
+      "namespace": "core",
+      "compact": true,
+      "flagsPosition": 3,
+      "fields": [
+        {
+          "name": "hash",
+          "required": true,
+          "type": "@core/algorithm",
+          "version": 3
+        },
+        {
+          "name": "quorum",
+          "required": true,
+          "type": "uint",
+          "version": 3
+        },
+        {
+          "name": "signers",
+          "required": true,
+          "array": true,
+          "type": "@core/signer/v4",
+          "version": 3
+        },
+        {
+          "name": "allowPatch",
+          "type": "bool",
+          "version": 3
+        },
+        {
+          "name": "prologue",
+          "inline": true,
+          "type": "@core/prologue",
+          "version": 3
+        },
+        {
+          "name": "linked",
+          "array": true,
+          "type": "fixed32",
+          "version": 3
+        },
+        {
+          "name": "userData",
+          "type": "buffer",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "auth",
+      "namespace": "core",
+      "compact": false,
+      "flagsPosition": 2,
+      "fields": [
+        {
+          "name": "key",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        },
+        {
+          "name": "discoveryKey",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        },
+        {
+          "name": "manifest",
+          "type": "@core/manifest",
+          "version": 3
+        },
+        {
+          "name": "keyPair",
+          "type": "@cryptotag/key-pair",
+          "version": 3
+        },
+        {
+          "name": "encryptionKey",
+          "type": "buffer",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "head",
+      "namespace": "core",
+      "compact": false,
+      "flagsPosition": 3,
+      "fields": [
+        {
+          "name": "fork",
+          "required": true,
+          "type": "uint",
+          "version": 3
+        },
+        {
+          "name": "length",
+          "required": true,
+          "type": "uint",
+          "version": 3
+        },
+        {
+          "name": "rootHash",
+          "required": true,
+          "type": "fixed32",
+          "version": 3
+        },
+        {
+          "name": "signature",
+          "type": "buffer",
+          "version": 3
+        },
+        {
+          "name": "timestamp",
+          "type": "uint64",
+          "version": 3
+        }
+      ]
+    },
+    {
+      "name": "group",
+      "namespace": "core",
+      "compact": true,
+      "flagsPosition": -1,
+      "fields": [
+        {
+          "name": "key",
+          "required": true,
+          "type": "fixed32",
+          "version": 4
+        },
+        {
+          "name": "pointer",
+          "required": true,
+          "type": "uint",
+          "version": 4
+        }
+      ]
     }
   ],
   "namespaces": [
     {
       "name": "corestore",
+      "external": "../../external.js"
+    },
+    {
+      "name": "core",
       "external": "../../external.js"
     }
   ]

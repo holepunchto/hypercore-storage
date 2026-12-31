@@ -4,10 +4,12 @@
   "main": "index.js",
   "files": [
     "index.js",
+    "messages.js",
     "lib/*.js",
     "encoding/*",
     "migrations/0/*.js",
-    "migrations/1/*.js"
+    "migrations/1/*.js",
+    "migrations/2/*.js"
   ],
   "scripts": {
     "format": "prettier --write .",
@@ -64,6 +66,7 @@
   "devDependencies": {
     "bare-os": "^3.9.1",
     "brittle": "^3.7.0",
+    "cryptotag": "^1.3.0",
     "hypercore-storage-2.9.0": "npm:hypercore-storage@^2.9.0",
     "lunte": "^1.3.0",
     "prettier": "^3.6.2",

@@ -7,7 +7,7 @@ const crypto = require('hypercore-crypto')
 const c = require('compact-encoding')
 const m = require('./messages.js')
 const View = require('../../lib/view.js')
-const { CorestoreTX, CoreTX, CorestoreRX } = require('../../lib/tx.js')
+const { CorestoreTX, CoreTX } = require('../../lib/tx.js')
 
 const EMPTY_NODE = b4a.alloc(40)
 const EMPTY_PAGE = b4a.alloc(4096)
@@ -552,22 +552,8 @@ async function core (core, { version, dryRun = true, gc = true }) {
 }
 
 async function commitCoreMigration (auth, core, version) {
-  const view = new View()
-  const rx = new CorestoreRX(core.db, view)
-
-  const storeCorePromise = rx.getCore(auth.discoveryKey)
-  rx.tryFlush()
-
-  const storeCore = await storeCorePromise
-
-  storeCore.version = version
-
-  const tx = new CorestoreTX(view)
-
-  tx.putCore(auth.discoveryKey, storeCore)
-  tx.apply()
-
-  await View.flush(view.changes, core.db)
+  // the core was written in the version 2 layout, rewrite it as the latest
+  await require('../2').core(core, { version })
 }
 
 async function getBlockFromFile (file, core, index, roots, cache) {

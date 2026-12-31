@@ -1,5 +1,7 @@
 const path = require('path')
 const Hyperschema = require('hyperschema')
+const { ALGORITHMS } = require('cryptotag')
+const cryptotag = require('cryptotag/build')
 
 const SPEC = path.resolve('./encoding/spec/hyperschema')
 
@@ -26,7 +28,7 @@ corestore.register({
 })
 
 corestore.register({
-  name: 'head-v1',
+  name: 'head/v1',
   fields: [
     {
       name: 'allocated',
@@ -44,7 +46,7 @@ corestore.register({
 })
 
 corestore.register({
-  name: 'head-v2',
+  name: 'head/v2',
   fields: [
     {
       name: 'cores',
@@ -77,12 +79,12 @@ corestore.register({
   versions: [
     {
       version: 1,
-      type: '@corestore/head-v1',
+      type: '@corestore/head/v1',
       map: 'headLegacyMap'
     },
     {
-      version: 2,
-      type: '@corestore/head-v2'
+      version: 3,
+      type: '@corestore/head/v2'
     }
   ]
 })
@@ -129,12 +131,17 @@ corestore.register({
   ]
 })
 
+cryptotag.schema(schema)
+
 const core = schema.namespace('core')
+
+core.require(path.resolve('./encoding/external.js'))
 
 core.register({
   name: 'hashes',
   offset: 0,
   strings: true,
+  strict: true,
   enum: ['blake2b']
 })
 
@@ -142,6 +149,7 @@ core.register({
   name: 'signatures',
   offset: 0,
   strings: true,
+  strict: true,
   enum: ['ed25519']
 })
 
@@ -168,7 +176,15 @@ core.register({
 })
 
 core.register({
-  name: 'signer',
+  name: 'algorithm',
+  offset: 1,
+  strings: true,
+  strict: true,
+  enum: Object.keys(ALGORITHMS)
+})
+
+core.register({
+  name: 'signer/v3',
   compact: true,
   fields: [
     {
@@ -183,8 +199,52 @@ core.register({
     },
     {
       name: 'publicKey',
-      type: 'fixed32', // should prop have been buffer but we can change when we version bump
+      type: 'fixed32',
       required: true
+    }
+  ]
+})
+
+core.register({
+  name: 'signer/v4',
+  compact: true,
+  fields: [
+    {
+      name: 'signature',
+      type: '@core/algorithm',
+      required: true
+    },
+    {
+      name: 'publicKey',
+      type: 'buffer',
+      required: true
+    },
+    {
+      name: 'namespace',
+      type: 'fixed32',
+      required: true
+    }
+  ]
+})
+
+core.register({
+  name: 'prologue/v3',
+  compact: true,
+  fields: [
+    {
+      name: 'hash',
+      type: 'fixed32',
+      required: true
+    },
+    {
+      name: 'length',
+      type: 'uint',
+      required: true
+    },
+    {
+      name: 'namespace',
+      type: 'fixed32',
+      constant: null
     }
   ]
 })
@@ -202,12 +262,16 @@ core.register({
       name: 'length',
       type: 'uint',
       required: true
+    },
+    {
+      name: 'namespace',
+      type: 'fixed32'
     }
   ]
 })
 
 core.register({
-  name: 'manifest',
+  name: 'auth/v2/manifest',
   flagsPosition: 1, // compat
   fields: [
     {
@@ -231,18 +295,18 @@ core.register({
     },
     {
       name: 'signers',
+      type: '@core/signer/v3',
       array: true,
-      required: true,
-      type: '@core/signer'
+      required: true
     },
     {
       name: 'prologue',
-      type: '@core/prologue'
+      type: '@core/prologue/v3'
     },
     {
       name: 'linked',
-      array: true,
-      type: 'fixed32'
+      type: 'fixed32',
+      array: true
     },
     {
       name: 'userData',
@@ -252,7 +316,112 @@ core.register({
 })
 
 core.register({
-  name: 'keyPair',
+  name: 'manifest/v3',
+  compact: true,
+  flagsPosition: 0, // same layout as the hypercore manifest
+  fields: [
+    {
+      name: 'hash',
+      type: '@core/hashes',
+      required: true
+    },
+    {
+      name: 'quorum',
+      type: 'uint',
+      required: true
+    },
+    {
+      name: 'allowPatch',
+      type: 'bool'
+    },
+    {
+      name: 'signers',
+      type: '@core/signer/v3',
+      array: true,
+      required: true
+    },
+    {
+      name: 'prologue',
+      type: '@core/prologue/v3'
+    },
+    {
+      name: 'linked',
+      type: 'fixed32',
+      array: true
+    },
+    {
+      name: 'userData',
+      type: 'buffer'
+    }
+  ]
+})
+
+core.register({
+  name: 'manifest/v0',
+  external: 'manifestV0'
+})
+
+core.register({
+  name: 'manifest',
+  versions: [
+    {
+      version: 0,
+      type: '@core/manifest/v0'
+    },
+    {
+      version: 3, // also versions 1 and 2
+      type: '@core/manifest/v3'
+    },
+    {
+      version: 4,
+      type: '@core/manifest/v4'
+    }
+  ]
+})
+
+core.register({
+  name: 'manifest/v4',
+  compact: true,
+  fields: [
+    {
+      name: 'hash',
+      type: '@core/algorithm',
+      required: true
+    },
+    {
+      name: 'quorum',
+      type: 'uint',
+      required: true
+    },
+    {
+      name: 'signers',
+      type: '@core/signer/v4',
+      array: true,
+      required: true
+    },
+    {
+      name: 'allowPatch',
+      type: 'bool'
+    },
+    {
+      name: 'prologue',
+      type: '@core/prologue',
+      inline: true
+    },
+    {
+      name: 'linked',
+      type: 'fixed32',
+      array: true
+    },
+    {
+      name: 'userData',
+      type: 'buffer'
+    }
+  ]
+})
+
+core.register({
+  name: 'keyPair/v2',
   compact: true,
   fields: [
     {
@@ -269,7 +438,7 @@ core.register({
 })
 
 core.register({
-  name: 'group',
+  name: 'group/v2',
   fields: [
     {
       name: 'key',
@@ -278,6 +447,51 @@ core.register({
     {
       name: 'pointer',
       type: 'uint'
+    }
+  ]
+})
+
+core.register({
+  name: 'group',
+  compact: true,
+  fields: [
+    {
+      name: 'key',
+      type: 'fixed32',
+      required: true
+    },
+    {
+      name: 'pointer',
+      type: 'uint',
+      required: true
+    }
+  ]
+})
+
+core.register({
+  name: 'auth/v2',
+  fields: [
+    {
+      name: 'key',
+      type: 'fixed32',
+      required: true
+    },
+    {
+      name: 'discoveryKey',
+      type: 'fixed32',
+      required: true
+    },
+    {
+      name: 'manifest',
+      type: '@core/auth/v2/manifest'
+    },
+    {
+      name: 'keyPair',
+      type: '@core/keyPair/v2'
+    },
+    {
+      name: 'encryptionKey',
+      type: 'buffer'
     }
   ]
 })
@@ -301,11 +515,41 @@ core.register({
     },
     {
       name: 'keyPair',
-      type: '@core/keyPair'
+      type: '@cryptotag/key-pair'
     },
     {
       name: 'encryptionKey',
       type: 'buffer'
+    }
+  ]
+})
+
+core.register({
+  name: 'head/v2',
+  fields: [
+    {
+      name: 'fork',
+      type: 'uint',
+      required: true
+    },
+    {
+      name: 'length',
+      type: 'uint',
+      required: true
+    },
+    {
+      name: 'rootHash',
+      type: 'fixed32',
+      required: true
+    },
+    {
+      name: 'signature',
+      type: 'optionalBuffer',
+      required: true
+    },
+    {
+      name: 'timestamp',
+      type: 'uint64'
     }
   ]
 })
@@ -330,13 +574,11 @@ core.register({
     },
     {
       name: 'signature',
-      type: 'optionalBuffer',
-      required: true
+      type: 'buffer'
     },
     {
       name: 'timestamp',
-      type: 'uint64',
-      required: false
+      type: 'uint64'
     }
   ]
 })
@@ -382,8 +624,8 @@ core.register({
 
 core.register({
   name: 'sessions',
-  array: true,
-  type: '@core/session'
+  type: '@core/session',
+  array: true
 })
 
 core.register({
